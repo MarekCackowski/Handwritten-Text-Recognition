@@ -96,6 +96,8 @@ This script handles the verification and execution of each training phase step b
 
 Individual scripts can also be run independently if a specific stage needs retraining.
 
+**Note:** Any changes to the CRNN require retraining the entire cascade end-to-end, as CapsNet learns from errors routed by the CRNN, which subsequently propagate to the Transformer.
+
 ## Technologies Used
 
 * **PyTorch:** Models, Tensor operations, AMP
