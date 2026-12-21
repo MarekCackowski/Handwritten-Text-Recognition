@@ -23,10 +23,10 @@ CHAR_REPLACEMENT = {
 
 def sanitize_dataset():
     if not os.path.exists(DATA_ROOT):
-        print(f"Błąd: Folder {DATA_ROOT} nie istnieje!")
+        tqdm.write(f'Błąd: Folder {DATA_ROOT} nie istnieje!')
         return
 
-    print(f"Skanowanie: {DATA_ROOT}")
+    tqdm.write(f'Skanowanie: {DATA_ROOT}')
     renamed_count = 0
 
     # Rekurencyjne przejście przez wszystkie podfoldery
@@ -64,12 +64,12 @@ def sanitize_dataset():
                 try:
                     os.rename(old_path, new_path)
                     renamed_count += 1
-                    # print(f"Zmieniono: {filename} -> {new_filename}")
+                    tqdm.write(f"Zmieniono: {filename} -> {new_filename}")
                 except Exception as e:
-                    print(f"Błąd przy zmianie {filename}: {e}")
+                    tqdm.write(f'Błąd przy zmianie {filename}: {e}')
 
-    print(f"\nZakończono! Zmieniono nazw {renamed_count} plików.")
-    print("Teraz Twoje pliki są bezpieczne (np. 'Mr#D.png' zamiast 'Mr..png').")
+    tqdm.write(f'\nZakończono! Zmieniono nazw {renamed_count} plików.')
+    tqdm.write("Teraz Twoje pliki są bezpieczne (np. 'Mr#D.png' zamiast 'Mr..png').")
 
 
 if __name__ == "__main__":

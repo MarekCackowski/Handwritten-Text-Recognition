@@ -1,63 +1,61 @@
-import contextlib
+import gc
+import json
+import math
+import multiprocessing
 import os
+import random
+import re
 import shutil
 import sys
-
+import time
+from typing import cast, List, Union, Tuple
+from Data.CapsNetCropsExport import CognitiveSegmentationAgent
+import albumentations as alb
+from albumentations.pytorch import ToTensorV2
+import cv2 as cv
+import h5py
+from Levenshtein import distance as edit_distance
+import mlflow
+from mlflow.exceptions import MlflowException
+import numpy as np
+import psutil
+import torch
+import torch.nn as nn
+import torch.nn.functional as func
+import torch.optim as optim
+from torch.optim.swa_utils import AveragedModel
+from torch.utils.data import Dataset, DataLoader, ConcatDataset, Subset
+from torch.utils.tensorboard import SummaryWriter
+import torchvision.models as models
 from torchvision.ops import DeformConv2d
+from tqdm import tqdm
+
+cv.setNumThreads(0)
+cv.ocl.setUseOpenCL(False)
+
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["OPENCV_IO_ENABLE_OPENEXR"] = "1"
 
-# Dodanie ścieżki do głównego katalogu projektu do sys.path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 root_dir = os.path.dirname(current_dir)
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-import difflib
-import gc
-import glob
-import json
-import math
-import multiprocessing
-import random
-import re
-from typing import cast, List, Union, Tuple
-import time
-import uuid
-from collections import Counter
-import albumentations as alb
-from torchvision.transforms import v2
-import cv2 as cv
-cv.setNumThreads(0) # Już i tak wielowątkowość, więc żeby nie tworzyć kilkunastu nowych wątków za każdym wywołaniem
-cv.ocl.setUseOpenCL(False)
-import h5py
-import numpy as np
-import seaborn as sns
-import mlflow
-from mlflow.exceptions import MlflowException
-import torch
-import torch.nn as nn
-import torch.nn.functional as func
-import torch.optim as optim
-import torchvision.models as models
-from Levenshtein import distance as edit_distance
-from albumentations.pytorch import ToTensorV2
-from scipy.ndimage import map_coordinates, gaussian_filter
-from skimage.filters import threshold_sauvola
-from sklearn.metrics import confusion_matrix
-from torch.optim.swa_utils import AveragedModel
-from torch.utils.data import Dataset, DataLoader, ConcatDataset, Sampler, WeightedRandomSampler, random_split, Subset
-from torch.utils.tensorboard import SummaryWriter
-from tqdm import tqdm
-import psutil
-from sklearn.metrics import confusion_matrix
-from Preprocessing.Preprocessing import Preprocessing # type: ignore . W Dockerze jest ok
-from craft_text_detector import Craft
+from Preprocessing.Preprocessing import Preprocessing  # type: ignore
+from Data.PolishSyntheticWords import (
+    PolishSyntheticDataset,
+    build_length_balanced_sampler,
+    calibrate_blank_threshold,
+    generate_final_report,
+    get_full_htr_char_list,
+    load_sjp_dictionary,
+    optimize_uncertainty_thresholds,
+)
 
 try:
-    from run_all import epoch_progress_bar, get_optimal_workers, smart_gpu_guard
+    from run_all import epoch_progress_bar
 except ImportError:
     def epoch_progress_bar(iterable, total_epochs: int, stage_name: str, initial: int = 0):
         return tqdm(
@@ -68,45 +66,19 @@ except ImportError:
             unit="ep",
             bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]{postfix}",
             dynamic_ncols=True,
+            file=sys.stderr,
         )
 
-    def get_optimal_workers(max_workers: int = 4, ram_per_worker_gb: float = 2.5) -> int:
-        avail_gb = psutil.virtual_memory().available / (1024 ** 3)
-        return min(max_workers, max(0, int((avail_gb - 3.0) // ram_per_worker_gb)))
-
-    def smart_gpu_guard(min_free_ratio: float = 0.10, max_temp_c: int = 86) -> None:
-        if torch.cuda.is_available():
-            free_mem, total_mem = torch.cuda.mem_get_info()
-            if total_mem > 0 and (free_mem / total_mem) < min_free_ratio:
-                torch.cuda.empty_cache()
-
 def now():
+    """ Zwraca aktualny czas w formacie HH:MM:SS, używany do logowania postępu treningu i debugowania. """
     return time.strftime('%H:%M:%S')
-
-# Ustawienie priorytetu procesu (bezpieczne dla Windows i Linux/Docker)
-current_dir = os.path.dirname(os.path.abspath(__file__))
-p = psutil.Process(os.getpid())
-try:
-    if os.name == 'nt':
-        # Logika dla Windowsa
-        p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-    else:
-        # Logika dla Linuxa (Docker)
-        p.nice(10)
-except (psutil.AccessDenied, psutil.Error):
-        # Nie przerywamy pracy, bo to nie wpływa na jakość modelu
-        pass
-except ImportError:
-    tqdm.write(f"[{now()}] Brak biblioteki 'psutil'. Priorytet pozostaje domyślny.")
-except Exception as e:
-    tqdm.write(f"[{now()}] Nieoczekiwany błąd zmiany priorytetu: {e}")
 
 # Konfiguracja środowiska
 IS_DOCKER = os.path.exists('/.dockerenv')
 
 if IS_DOCKER:
     BASE_PATH = "/app"
-    DATA_ROOT = "/app/data"
+    DATA_ROOT = os.getenv("BASE_DIR", "/app/Data")
     OUTPUT_BASE = os.path.join(BASE_PATH, "output_data")
     OUTPUT_NPZ = os.path.join(DATA_ROOT, "dataset.npz")
 else:
@@ -123,17 +95,6 @@ WORKERS_FINE = 2 # Model SWA przechowuje więcej wag w pamięci, więc ogranicza
 
 # Urządzenie
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
-# Definicja głównego katalogu projektu (wewnątrz kontenera)
-if IS_DOCKER:
-    BASE_PATH = "/app"
-    DATA_ROOT = "/app/data"
-    OUTPUT_BASE = os.path.join(BASE_PATH, "output_data")
-else:
-    # Używamy ścieżki do lokalnego katalogu projektu
-    BASE_PATH = os.path.expanduser("~/OCR/HandwrittenTextRecognition")
-    DATA_ROOT = os.path.join(BASE_PATH, "data")
-    OUTPUT_BASE = os.path.join(BASE_PATH, "output_data")
 
 # Podstawowa ścieżka do zbioru IAM
 RAW_SOURCE_DIR = os.path.normpath(os.path.join(DATA_ROOT, "iam_words", "words"))
@@ -159,33 +120,10 @@ os.makedirs(VISUAL_DEBUG_DIR, exist_ok=True)
 os.makedirs(CAPSNET_DATA_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
 
-# Konfiguracja GPU pod uczenie i Tensorboard do podsumowań CER/WER
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-def get_writer(path):
-    return SummaryWriter(log_dir=path)
-
-IMAGE_HEIGHT = 64
-STOP_THRESHOLD = 0.001
-VAL_LOSS_THRESHOLD = 0.0002
-ENTROPY_THRESHOLD = 0.5
-CONF_THRESHOLD = 0.7
-ENT_THRESHOLD = 0.5
-PURE_RATE = 0.05
-UPPER_RATE = 0.3
-MAX_PER_CLASS = 1500
 DIV_FACTOR = 20
 IAM_MEAN = (0.8491,)
 IAM_STD = (0.2259,)
-MEAN, STD = 0.8491, 0.2259
-MATRIX_PATH = os.path.join(CHECKPOINT_FOLDER, "confusion_matrix_final")
-BG_COLOR = 255
 
-""" Ekstrakcja cech w module CRNN dla pojedynczych wyrazów opiera się na fizycznym 
-    batchu o rozmiarze 4, co optymalizuje zajętość VRAM podczas przechowywania map cech. 
-    Zastosowanie akumulacji gradientów pozwala emulować stabilny, efektywny batch o
-    rozmiarze 64. Taka konfiguracja uśrednia szum wynikający z nietypowych krojów
-    pisma i stabilizuje kierunek spadku funkcji celu CTC.
-    Później w fazie fine tune zmniejszamy do 8, co pozwala na dwukrotnie częstszą aktualizację wag. """
 BATCH_SIZE = 4
 ACCUMULATION_STEPS_MAIN = 16
 ACCUMULATION_STEPS_FINE = 8
@@ -193,29 +131,13 @@ ACCUMULATION_STEPS_FINE = 8
 # Gwarancja determinizmu (reszta już dzieje się w innych metodach)
 g = torch.Generator()
 
-""" Faza Main: Służy budowie wizualnych fundamentów modelu.
-    Przekazujemy zniekształcone próbki, żeby zbudował on podstawy odporności na szum,
-    zmienne oświetlenie i niedoskonałości skanów, zanim przejdzie do analizy precyzyjnej. 
-    W tej fazie model uczy się mapować surowe piksele na stabilne reprezentacje znaków, 
-    a stosunkowo wysoki Learning Rate pozwala mu szybko znaleźć najgłębszą dolinę błędu. """
 EPOCHS_MAIN = 17
 PATIENCE_MAIN = 5
 LR_MAIN = 2.5e-4 # Przy 5e-5 model szybko utknął w lokalnym minimum, 1e-4 to za mało, a 2.5e-4 pozwala na stabilny spadek straty osiągając ostatecznie lepszy wynik
 PCT_START = 0.15 # 3 epoki na znalezienie dobrego kierunku
 
-""" Faza Fine Tune: Służy precyzyjnemu dopasowaniu modelu do specyfiki pisma odręcznego.
-    W tej fazie model uczy się subtelnych różnic między podobnymi znakami, a niski LR pozwala
-    na delikatne dostrojenie wag, minimalizując ryzyko przeuczenia. Obrazy nie są już tak
-    mocno zniekształcone, co pozwala modelowi skupić się na drobnych detalach i niuansach pisma. """
 EPOCHS_FINE_TUNE = 8
-LR_FINE_TUNE = 1e-5
-
-""" Faza Alignment: Ekstremalnie niski krok uczenia.
-    Epoki delikatnego klastrowania i kategoryzacji wyodrębnionych cech w przestrzeni wielowymiarowej.
-    Zapewnia to czyste wejście dla modułów CapsNet i Transformer, znacznie ułatwiając
-    im późniejszą analizę przez lepsze rozdzielanie klas i redukcję szumu. """
 EPOCHS_ALIGN = 3
-LR_ALIGN = 5e-6
 
 def worker_init_fn(worker_id):
     """ Każdy worker otrzymuje unikalny seed oparty na globalnym seedzie, co zapewnia różnorodność augmentacji i losowego próbkowania,
@@ -223,168 +145,6 @@ def worker_init_fn(worker_id):
     worker_seed = (torch.initial_seed() + worker_id) % 2**32
     np.random.seed(worker_seed)
     random.seed(worker_seed)
-    
-
-def val_process_fn(image, **kwargs):
-    """ Wrapper dla Albumentations ze ścisłym zachowaniem naturalnych proporcji.
-        Zupełnie usuwa sztuczne limity szerokości, zapobiegając rozciąganiu i zgniataniu tekstu. """
-    h_orig, w_orig = image.shape[:2]
-    
-    # Obliczamy proporcjonalną szerokość względem docelowej wysokości
-    aspect_ratio = w_orig / h_orig
-    target_w = int(IMAGE_HEIGHT * aspect_ratio)
-    
-    # Zwracamy obraz w idealnych proporcjach - paddingiem zajmie się collate_fn
-    return Preprocessing.process_for_crnn(image, target_h=IMAGE_HEIGHT, target_w=target_w)
-
-VAL_TRANSFORMS = alb.Compose([
-    alb.Lambda(name="GeometricNormalization", image=val_process_fn),
-    alb.Normalize(mean=IAM_MEAN, std=IAM_STD),
-    ToTensorV2()
-])
-
-REVERSE_PUNCTUATION_MAP = {
-    '#D': '.', '#C': ',', '#A': "'", '#E': '!', '#H': '-', '#B': '(',
-    '#K': ')', '#S': ';', '#L': ':', '#Q': '?', '#F': '/', '#M': '$', '#P': '%'
-}
-FILENAME_MAP = {
-    'dot': '.', 'comma': ',', 'apostrophe': "'", 'exclamation': '!',
-    'hyphen': '-', 'lparen': '(', 'rparen': ')', 'semicolon': ';',
-    'colon': ':', 'slash': '/', 'question': '?', 'percent': '%'
-}
-string_confusion = {}
-
-def now():
-    """ Zwraca aktualny czas w formacie HH:MM:SS, używany do logowania postępu treningu i debugowania. """
-    return time.strftime('%H:%M:%S')
-
-
-class ScRN_STN(nn.Module):
-    """ Symmetric Character Rectification Network oparte na TPS.
-        Automatycznie dostosowuje siatkę wyjściową do rozmiarów obrazu wejściowego, zapobiegając niszczeniu proporcji krótkich słów. 
-        Najpierw Localization Network przewiduje przesunięcia punktów kontrolnych względem symetrycznych pozycji docelowych,
-        Potem obliczana jest macierz TPS, a na końcu generowana jest siatka transformacji dla oryginalnych wymiarów obrazu,
-        która prostuje tekst. Dzięki temu nawet krótkie słowa zachowują swoje proporcje, a model uczy się rozpoznawać znaki bez zniekształceń.
-        Uczy się razem z CRNN, przez co poprawia jakość swojej lokalizacji i prostowania tekstu na podstawie dialogu straty z CRNN. """
-    def __init__(self, F=20, loc_size=(32, 64), input_channels=1):
-        super(ScRN_STN, self).__init__()
-        self.F = F
-        self.loc_size = loc_size
-        self.nc = input_channels
-
-        """ Wydobywamy z obrazu cechy przez początkową Conv2d, potem MaxPool2d redukuje wymiarowość, żeby sieć mniej zwracała
-            uwagę na dokładne położenie. Następnie aktywacja odporna na umieranie neuronów. Dodaje nieliniowość, która
-            pozwala wyciągnąć z obrazu bardziej złożone cechy. Powtarzamy dla lepszych wyników. """
-        self.localization = nn.Sequential(
-            nn.Conv2d(self.nc, 32, kernel_size=5),
-            nn.MaxPool2d(2, stride=2),
-            nn.PReLU(32),
-            nn.Conv2d(32, 64, kernel_size=5),
-            nn.MaxPool2d(2, stride=2),
-            nn.PReLU(64)
-        )
-
-        # Dynamiczne wyliczanie wyjścia po warstwach konwolucyjnych i MaxPool2d
-        h_out = ((self.loc_size[0] - 4) // 2 - 4) // 2
-        w_out = ((self.loc_size[1] - 4) // 2 - 4) // 2
-        fc_in_features = 64 * h_out * w_out
-
-        """ Zajmuje się określaniem siły wygięcia każdego z otrzymanych punktów, najpierw liniowo mapuje do 256 liczb,
-            następnie wprowadza nieliniowość za pomocą PReLU, a na ostatnim etapie mapuje wyuczone cechy na konkretne
-            parametry geometryczne określające, w jaki sposób wyprostować obraz by stał się czytelny dla CRNN. """
-        self.fc_loc = nn.Sequential(
-            nn.Linear(fc_in_features, 256),
-            nn.PReLU(256),
-            nn.Linear(256, (self.F // 2) * 4)
-        )
-
-        layer = self.fc_loc[2]
-        if isinstance(layer, nn.Linear):
-            layer.weight.data.zero_()
-            layer.bias.data.zero_()
-
-        # Obliczamy macierz odwrotną tylko raz (zależy wyłącznie od liczby punktów F, nie od wymiarów obrazu)
-        self._build_inverse_matrix()
-
-    def _build_inverse_matrix(self):
-        # Zmniejszone do 0.05, żeby model nie ucinał końcówek
-        margin = 0.05
-        N = self.F
-
-        x_coords = torch.linspace(-1 + margin, 1 - margin, N // 2)
-        p_top = torch.stack([x_coords, torch.full_like(x_coords, -1 + margin)], dim=1)
-        p_bottom = torch.stack([x_coords, torch.full_like(x_coords, 1 - margin)], dim=1)
-        target_points = torch.cat([p_top, p_bottom], dim=0)
-
-        diff = target_points.unsqueeze(0) - target_points.unsqueeze(1)
-        dist_sq = torch.sum(diff ** 2, dim=2)
-        K = dist_sq * torch.log(dist_sq + 1e-6)
-        P = torch.cat([torch.ones(N, 1), target_points], dim=1)
-
-        L = torch.zeros(N + 3, N + 3)
-        L[:N, :N] = K
-        L[:N, N:] = P
-        L[N:, :N] = P.t()
-
-        inv_L = torch.linalg.inv(L)
-
-        self.register_buffer('target_points', target_points)
-        self.register_buffer('inv_L_ref', inv_L)
-
-    def _get_grid_matrix(self, h, w, device):
-        """ Dynamiczne generowanie siatki w oparciu o aktualne H i W tensora. """
-        target_points_tensor = cast(torch.Tensor, self.target_points)
-        
-        grid_x = torch.linspace(-1, 1, w, device=device)
-        grid_y = torch.linspace(-1, 1, h, device=device)
-        grid_y, grid_x = torch.meshgrid(grid_y, grid_x, indexing='ij')
-
-        base_coords = torch.stack([grid_x.flatten(), grid_y.flatten()], dim=1)
-        
-        grid_diff = base_coords.unsqueeze(1) - target_points_tensor.unsqueeze(0)
-        grid_dist_sq = torch.sum(grid_diff ** 2, dim=2)
-        grid_rbf = grid_dist_sq * torch.log(grid_dist_sq + 1e-6)
-
-        return torch.cat([grid_rbf, torch.ones(h * w, 1, device=device), base_coords], dim=1)
-
-    def forward(self, img):
-        B, C, H, W = img.size()
-
-        # Lokalizacja wymusza skalowanie tylko na potrzeby predykcji punktów
-        img_loc = func.interpolate(img, size=self.loc_size, mode='bilinear', align_corners=True)
-        features = self.localization(img_loc)
-        features = features.view(B, -1)
-
-        params = self.fc_loc(features)
-        params = params.view(B, self.F // 2, 4)
-
-        c_x = torch.tanh(params[:, :, 0]) * 0.1
-        c_y = torch.tanh(params[:, :, 1]) * 0.1
-        s_cos = torch.tanh(params[:, :, 2]) * 0.1
-        s_sin = torch.tanh(params[:, :, 3]) * 0.1
-
-        delta_top = torch.stack([c_x + s_cos, c_y - s_sin], dim=2)
-        delta_bottom = torch.stack([c_x - s_cos, c_y + s_sin], dim=2)
-        delta = torch.cat([delta_top, delta_bottom], dim=1)
-
-        target_points_tensor = cast(torch.Tensor, self.target_points)
-        inv_L_ref_tensor = cast(torch.Tensor, self.inv_L_ref)
-
-        source_points = target_points_tensor.unsqueeze(0) + delta
-
-        zeros = torch.zeros(B, 3, 2, device=img.device)
-        Y = torch.cat([source_points, zeros], dim=1)
-        weights = torch.matmul(inv_L_ref_tensor, Y)
-
-        # Generujemy siatkę TPS dla oryginalnych wymiarów obrazu
-        grid_matrix = self._get_grid_matrix(H, W, img.device)
-        
-        source_coords = torch.matmul(grid_matrix, weights)
-        grid = source_coords.view(B, H, W, 2)
-
-        transformed_img = func.grid_sample(img, grid, align_corners=True, padding_mode='zeros')
-
-        return transformed_img
 
 
 class VisualAttention(nn.Module):
@@ -458,26 +218,6 @@ class CRAMBlock(nn.Module):
         return x + res
 
 
-class SEBlock(nn.Module):
-    """ Squeeze-and-Excitation Block: modeluje zależności między kanałami,
-        uwydatniając cechy istotne dla znaków (krawędzie) i wyciszając szum. """
-    def __init__(self, channels, reduction=16):
-        super().__init__()
-        self.squeeze = nn.AdaptiveAvgPool2d(1)
-        self.excitation = nn.Sequential(
-            nn.Linear(channels, channels // reduction, bias=False),
-            nn.PReLU(channels // reduction),
-            nn.Linear(channels // reduction, channels, bias=False),
-            nn.Sigmoid()
-        )
-
-    def forward(self, x):
-        b, c, _, _ = x.size()
-        y = self.squeeze(x).view(b, c)
-        y = self.excitation(y).view(b, c, 1, 1)
-        return x * y.expand_as(x)
-
-
 class EnhancedBiLSTM(nn.Module):
     """ Zapewnia stabilną dystrybucję cech i lepszą pamięć długoterminową.
         Zapobiega zanikaniu gradientu w długich słowach. """
@@ -510,67 +250,6 @@ class EnhancedBiLSTM(nn.Module):
         output = self.layer_norm(output)
 
         return output, hidden
-
-
-class RotaryEmbedding(nn.Module):
-    """ Zastępuje klasyczne PositionalEncoding. Realizuje mechanizm RoPE,
-        obracając pary cech w przestrzeni o unikalny kąt zależny od pozycji znaku. """
-    def __init__(self, d_model, max_len=2000):
-        super().__init__()
-        self.d_model = d_model
-        
-        # Wyliczamy odwrotności częstotliwości (thetas) dla połowy wymiaru cech
-        inv_freq = 1.0 / (10000 ** (torch.arange(0, d_model, 2).float() / d_model))
-        self.register_buffer("inv_freq", inv_freq)
-        
-        # Generujemy pełną macierz pozycji [max_len]
-        t = torch.arange(max_len, dtype=torch.float)
-        
-        # Iloczyn zewnętrzny tworzy macierz kątów dla każdej pozycji i połowy kanałów
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-        
-        # Duplikujemy kąty, aby pokryć pełny wymiar d_model [max_len, d_model]
-        emb = torch.cat((freqs, freqs), dim=-1)
-        
-        # Rejestrujemy bufory cosinusów i sinusów z wymiarem dla Batcha: [max_len, 1, d_model]
-        self.register_buffer("cos", emb.cos().unsqueeze(1))
-        self.register_buffer("sin", emb.sin().unsqueeze(1))
-
-    def _rotate_half(self, x):
-        """ Sprytny trik macierzowy do rotacji 2D: zmienia [x1, x2] w [-x2, x1] """
-        x1 = x[..., :self.img_d_half()]
-        x2 = x[..., self.img_d_half():]
-        return torch.cat((-x2, x1), dim=-1)
-
-    def img_d_half(self):
-        return self.d_model // 2
-
-    def forward(self, x):
-        # x ma kształt: [Kroki_Czasowe (T), Batch (B), Kanały (C)]
-        t = x.size(0)
-        
-        # Ucinamy wykresy fal do aktualnej długości sekwencji ramek
-        cos = self.cos[:t, :, :]
-        sin = self.sin[:t, :, :]
-        
-        # Wzór rotacji wektora: x * cos(theta) + rotate_half(x) * sin(theta)
-        return x * cos + self._rotate_half(x) * sin
-
-
-class SpatialDropout1D(nn.Module):
-    """ W przeciwieństwie do standardowego dropoutu, który losowo zeruje pojedyncze aktywacje,
-        ta warstwa wyłącza całe kanały cech na całej ich długości w danej sekwencji. 
-        Wymusza to na modelu uczenie się niezależnych, bardziej odpornych reprezentacji znaków, 
-        co redukuje przeuczenie na specyficznych, powtarzalnych stylach pisma odręcznego. 
-        Wyłączanie pojedynczych pikseli jest bez sensu przy HCR. """
-    def __init__(self, p=0.15):
-        super(SpatialDropout1D, self).__init__()
-        # nn.Dropout1d wyłącza całe kanały
-        self.dropout = nn.Dropout1d(p)
-
-    def forward(self, x):
-        x = self.dropout(x)
-        return x
         
 
 class DeformableFeatureExtractor(nn.Module):
@@ -607,13 +286,6 @@ class ResNetCRNN(nn.Module):
            - Zabezpieczona Dropoutem przed generowaniem tzw. bełkotu. """
     def __init__(self, num_classes):
         super().__init__()
-
-        # STN — Geometryczna Rektyfikacja
-        self.stn = ScRN_STN(
-            F=20,
-            loc_size=(32, 64),
-            input_channels=1
-        )
 
         # Sekwencja mapowania cech dla RNN (Stabilizator Przestrzeni)
         self.map_to_seq = nn.Sequential(
@@ -678,7 +350,7 @@ class ResNetCRNN(nn.Module):
 
         """ Spatial dropout - wyłączanie całych kanałów cech, nie pojedynczych pikseli, co wymusza na modelu
             uczenie się bardziej odpornych reprezentacji znaków. """
-        self.spatial_drop = SpatialDropout1D(p=0.15)
+        self.spatial_drop = nn.Dropout1d(p=0.15)
 
         # Uproszczona projekcja do wymiaru wejściowego BiLSTM
         self.p = 0.1
@@ -697,14 +369,16 @@ class ResNetCRNN(nn.Module):
         # Wyjście klasyfikatora
         self.output = nn.Linear(1024, num_classes)
 
-        # Pomocnicze głowice (Transformer i Contrastive)
+        """ Pomocnicza głowica projekcyjna Contrastive (1024 -> 256 -> 128) z aktywacją GELU.
+            Rzutuje cechy sekwencyjne 1024D do przestrzeni wektorowej 128D na potrzeby
+            strat pomocniczych i metrycznych podczas treningu oraz wyrównania cech.
+            Parametr contrastive_alpha (wartość początkowa 0.7) jest uczącym się współczynnikiem
+            wagowym tej gałęzi. Wywołanie _init_rnn_weights() inicjalizuje wagi warstw rekurencyjnych. """
         self.contrastive_projection = nn.Sequential(
             nn.Linear(1024, 256),
             nn.GELU(),
             nn.Linear(256, 128)
         )
-        self.d_model = 256
-        self.transformer_projection = nn.Linear(512, self.d_model)
 
         self.contrastive_alpha = nn.Parameter(torch.tensor(0.7))
         self._init_rnn_weights()
@@ -713,50 +387,53 @@ class ResNetCRNN(nn.Module):
         for name, param in self.rnn.named_parameters():
             if 'weight_ih' in name or 'weight_hh' in name:
                 nn.init.orthogonal_(param)
+            elif 'bias_ih' in name or 'bias_hh' in name:
+                with torch.no_grad():
+                    param.fill_(0)
+                    # Efektywny bias forget gate = 1.0 (bias_ih=0, bias_hh=1.0), bez zmiany layer_norm.bias
+                    if 'bias_hh' in name:
+                        n = param.size(0)
+                        param[n // 4:n // 2].fill_(1.0)
             elif 'bias' in name:
                 with torch.no_grad():
                     param.fill_(0)
 
-    def forward(self, x, return_embeddings=False, return_context=False, return_stn=False):
-        # Rektyfikacja STN
-        stn_img = self.stn(x)
+    def forward(self, x, return_embeddings=False, return_context=False, return_stn=False, return_full_context=False):
+        # Zachowujemy wejście jako referencję dla gałęzi return_stn (kompatybilność z CapsNetCropsExport)
+        stn_img = x
 
         # Ekstrakcja cech z ResNet
-        x = self.cnn(stn_img)
+        x = self.cnn(x)
 
         # Stabilizacja i redukcja kanałów
         x = self.map_to_seq(x)
 
         # Zgniecenie osi wysokości (używamy uwagi wyliczającej wagi dla wierszy zamiast sztywnego view)
         x = self.attention(x)
-            
+
         # Aplikacja Spatial Dropout
         x = self.spatial_drop(x)
 
         # Projekcja do wejścia BiLSTM
         x = self.projection(x)
-        
+
         # Permute na format RNN
         x_rnn = x.permute(2, 0, 1).float()
 
-        # Aplikacja wbudowanego RoPE przed warstwą rekurencyjną
-        # x_rnn = self.rope(x_rnn) Na razie komentuje, bo chyba dubluje się z PositionalEncoding
-
         with torch.amp.autocast('cuda', enabled=False):
             recurrent_features, *_ = self.rnn(x_rnn)
-            
+
             # Aplikacja warstwy Dropout przed klasyfikatorem (Klucz do pozbycia się bełkotu)
             recurrent_features_dropped = self.dropout(recurrent_features)
             log_probs = self.output(recurrent_features_dropped)
 
-        # Routing tensorów 
+        # Routing tensorów
         if return_stn and return_context:
             return log_probs, recurrent_features.permute(1, 0, 2), stn_img
         if return_stn:
             return log_probs, stn_img
-        if return_context:
-            transformer_memory = self.transformer_projection(recurrent_features[..., :512].permute(1, 0, 2))
-            return log_probs, transformer_memory
+        if return_context or return_full_context:
+            return log_probs, recurrent_features.permute(1, 0, 2)
         if return_embeddings:
             pooled = recurrent_features.mean(dim=0)
             embeddings = self.contrastive_projection(pooled)
@@ -935,17 +612,6 @@ class AdvancedHTRAugmentor:
                 image[-actual_ph:, :] = cv.bitwise_or(image[-actual_ph:, :], np.flipud(phantom[:actual_ph, :]))
             
         return image
-    
-    @staticmethod
-    def create_realistic_space(height, width):
-        """ Zastępuje idealnie czarną próżnię zaszumionym tłem charakterystycznym dla skanów. """
-        if width <= 0:
-            return np.zeros((height, 1), dtype=np.uint8)
-        # Tworzymy delikatny szum o niskiej amplitudzie, który imituje fakturę papieru
-        base_bg = np.random.randint(0, 18, (height, width), dtype=np.uint8)
-        
-        # Rozmywamy, aby przypominało fakturę papieru, a nie cyfrowy szum
-        return cv.GaussianBlur(base_bg, (3, 3), 0)
 
 
 class IAMWordDataset(Dataset):
@@ -1049,12 +715,6 @@ class IAMWordDataset(Dataset):
         
     def get_text(self, idx):
         """ Zwraca tekst dla danego indeksu. """
-        # Sprawdzamy, czy to nasz zbiór polski
-        if hasattr(self, 'word_list'):
-            if not self.word_list:
-                return "test"
-            return self.word_list[idx % len(self.word_list)]
-    
         # Dla zbioru IAM
         if hasattr(self, 'valid_labels'):
              return self.valid_labels[idx]
@@ -1089,39 +749,10 @@ class IAMWordDataset(Dataset):
         return self.dataset_len
 
 
-class WidthBatchSampler(Sampler):
-    """  Grupowanie po szerokości obrazu, aby zminimalizować padding w batchu.
-        Wymaga, aby dataset miał dostęp do szerokości obrazów bez ich pełnego ładowania. """
-    def __init__(self, data_source, batch_size, shuffle=True):
-        self.batch_size = batch_size
-        self.shuffle = shuffle
-        self.info = data_source.get_image_info() 
-        
-        # Sortujemy indeksy według szerokości
-        self.sorted_indices = [x[0] for x in sorted(self.info, key=lambda x: x[1])]
-
-    def __iter__(self):
-        # Tworzymy listę batchy
-        batches = [self.sorted_indices[i:i + self.batch_size] 
-                   for i in range(0, len(self.sorted_indices), self.batch_size)]
-        
-        # Mieszamy kolejność batchy, ale nie elementy wewnątrz batcha
-        if self.shuffle:
-            random.shuffle(batches)
-            
-        yield from batches
-
-    def __len__(self):
-        return (len(self.sorted_indices) + self.batch_size - 1) // self.batch_size
-
-
 class HTREncoder:
     """ Słownik i dekoder HTR. Obsługuje CTC Blank, Spacje, Entropię Shannona oraz Beam Search z LM. """
-    # Stała interpunkcyjna używana w Visual Veto
-    PUNCT_TO_GUARD = ('.', ',', '!', '?', ':', ';', "'", ')')
-
     def __init__(self, char_list: List[str]):
-        # Wymuszamy, aby '[blank]' był zawsze pod indeksem 0, a spacja zachowała swój indeks
+        # Wymuszamy, aby '[blank]' był zawsze pod indeksem 0, a pozostałe 92 znaki zachowały swoje indeksy
         self.char_list = ['[blank]'] + [c for c in char_list if c != '[blank]']
 
         self.char_to_num = {c: i for i, c in enumerate(self.char_list)}
@@ -1149,7 +780,7 @@ class HTREncoder:
         mapping = {
             "question": "?", "dot": ".", "comma": ",",
             "exclamation": "!", "dash": "-", "slash": "/",
-            "doublequote": '"', "space": " ", "apostrophe": "'"
+            "doublequote": '"', "apostrophe": "'"
         }
         return mapping.get(str(char_raw).lower(), char_raw)
 
@@ -1234,7 +865,7 @@ class HTREncoder:
             last_char_raw = text_raw[-1] if text_raw else ''
             
             # LOGIKA VISUAL VETO
-            if last_char_raw in ".,!?:;()-\" '/" and not text_lm.endswith(last_char_raw):
+            if last_char_raw in ".,!?:;()-\"'/" and not text_lm.endswith(last_char_raw):
                 final_word = text_raw
             elif norm_dist > 0.55 and gibberish_penalty == 0:
                 final_word = text_raw
@@ -1329,14 +960,10 @@ def get_augmentations(phase):
                 alb.Perspective(scale=(0.01, 0.02), p=1.0, pad_mode=cv.BORDER_CONSTANT, pad_val=0), # Minimalna perspektywa
                 alb.GridDistortion(num_steps=4, distort_limit=0.02, p=1.0, border_mode=cv.BORDER_CONSTANT, value=0), # 2%, żeby nie niszczyć topologii liter i nie zlepiać znaków
             ], p=0.2),
-
-            # Rotate i Perspective mogą ścieśniać tekst powodując, że kilka liter może po prostu zbijać się w 'm'
-            alb.GridDistortion(num_steps=4, distort_limit=0.02, p=0.2, border_mode=cv.BORDER_CONSTANT, value=0),
             
             # OneOf dla ciężkiej geometrii
             alb.OneOf([
                 alb.ElasticTransform(alpha=1, sigma=50, alpha_affine=50, p=1.0, border_mode=cv.BORDER_CONSTANT, value=0), # Pisanie na pognieconej kartce papieru
-                alb.GridDistortion(num_steps=5, distort_limit=0.3, p=1.0, border_mode=cv.BORDER_CONSTANT, value=0), # Nierówne tempo pisania
                 alb.OpticalDistortion(distort_limit=0.2, shift_limit=0.1, p=1.0, border_mode=cv.BORDER_CONSTANT, value=0), # Wady skanera
             ], p=0.3),
 
@@ -1380,76 +1007,6 @@ def get_augmentations(phase):
             ToTensorV2()
         ])
     return None
-
-
-def get_label_from_filename(filename):
-    """ Dekoduje etykietę Ground Truth z nazwy pliku.
-        1. Usuwa rozszerzenie i unikalne sufiksy numeryczne.
-        2. Przywraca interpunkcję z kodów tekstowych (np. 'DOT' -> '.').
-        3. Mapuje przypadki specjalne przez słownik FILENAME_MAP.
-        4. Zamienia podkreślenia na spacje. """
-    name_no_ext = os.path.splitext(filename)[0]
-
-    # Usuwamy unikalny sufiks numeryczny
-    label = re.sub(r'_\d+$', '', str(name_no_ext))
-
-    # Zamiana podkreśleń (separatorów w nazwach plików) na spacje
-    label = label.replace('_', ' ')
-
-    for code, char in REVERSE_PUNCTUATION_MAP.items():
-        if code in label:
-            label = label.replace(code, char)
-
-    label = FILENAME_MAP.get(label, label)
-    return label.strip()
-
-
-def create_balanced_sampler(dataset, alphabet):
-    """ Tworzy WeightedRandomSampler z bezpiecznym pobieraniem tekstów z opakowanych zbiorów. """
-    def get_text_recursive(ds, idx):
-        # Obsługa Subset
-        if isinstance(ds, Subset):
-            # Przekierowujemy indeks na oryginalny zbiór
-            return get_text_recursive(ds.dataset, ds.indices[idx])
-        
-        # Obsługa ConcatDataset
-        elif isinstance(ds, ConcatDataset):
-            # Znajdujemy, w którym pod-zbiorze znajduje się indeks
-            for i, end_idx in enumerate(ds.cumulative_sizes):
-                if idx < end_idx:
-                    # Obliczamy lokalny indeks wewnątrz pod-zbioru
-                    local_idx = idx - (ds.cumulative_sizes[i-1] if i > 0 else 0)
-                    return get_text_recursive(ds.datasets[i], local_idx)
-        
-        # Jeśli dotarliśmy do źródła (IAMWordDataset lub PolishSyntheticDataset)
-        elif hasattr(ds, 'get_text'):
-            return ds.get_text(idx)
-        
-        return alphabet[0]
-
-    # Pobieranie wszystkich tekstów
-    all_texts = []
-    for i in range(len(dataset)):
-        text = get_text_recursive(dataset, i)
-        all_texts.append(text if text else alphabet[0])
-                
-    # Logika wag
-    char_counts = {char: 0 for char in alphabet}
-    for text in all_texts:
-        for char in text:
-            if char in char_counts:
-                char_counts[char] += 1
-                
-    # Waga znaku
-    char_weights = {char: 1.0 / (count + 1e-5) for char, count in char_counts.items()}
-    
-    sample_weights = []
-    for text in all_texts:
-        weight = sum(char_weights.get(c, 0) for c in text) / max(len(text), 1)
-        sample_weights.append(weight)
-        
-    weights_tensor = torch.DoubleTensor(sample_weights)
-    return WeightedRandomSampler(weights=weights_tensor, num_samples=len(weights_tensor), replacement=True)
 
 
 def collate_fn_dynamic(batch):
@@ -1521,151 +1078,6 @@ def collate_fn_dynamic(batch):
     return padded, labels, categories, original_widths
 
 
-def label_smoothed_ctc_loss(log_probs, targets, input_lengths, target_lengths, smoothing=0.0, reduction='none'):
-    """ CTC Loss z opcjonalnym label smoothing dla lepszej kalibracji modelu. W fazie fine-tune. """
-    raw_loss = nn.CTCLoss(blank=0, zero_infinity=True, reduction='none')(
-        log_probs, targets, input_lengths, target_lengths
-    )
-
-    if smoothing > 0:
-        """ Średnia kara po klasach (dim=-1), ale SUMA po czasie (dim=0).
-            W ten sposób skala kary rośnie proporcjonalnie do długości słowa (tak samo jak raw_loss).
-            Zakładamy standardowy wejściowy kształt CTC dla log_probs """
-        uniform_penalty = -log_probs.mean(dim=-1).sum(dim=0)
-        
-        # Zmienna smooth_loss zachowuje wektorowy kształt [N], chroniąc selekcję próbek dla S-OHEM.
-        smooth_loss = (1 - smoothing) * raw_loss + smoothing * uniform_penalty
-        
-        return smooth_loss if reduction == 'none' else smooth_loss.mean()
-
-    return raw_loss if reduction == 'none' else raw_loss.mean()
-
-
-def ace_loss(log_probs, targets, input_lengths, target_lengths, reduction='mean'):
-    """ ACE Loss (Aggregation Cross-Entropy)
-        Zamiast CTC, który wymaga blank tokens i może być nieefektywny dla długich sekwencji,
-        ACE agreguje prawdopodobieństwa per-character poprzez soft attention alignment.
-
-        Korzyści dla HCR:
-        1. Lepsza obsługa ligatur i połączonych znaków
-        2. Silniejszy gradient dla trudnych przykładów
-        3. Naturalna pewność na poziomie znaku (routing do CapsNet)
-        4. Brak blank token overhead """
-    T, N, C = log_probs.size()
-    device = log_probs.device
-
-    # Konwersja do prawdopodobieństw
-    probs = torch.exp(log_probs)
-
-    total_loss = 0.0
-    valid_samples = 0
-
-    for b in range(N):
-        seq_len = input_lengths[b].item()
-        tgt_len = target_lengths[b].item()
-
-        if tgt_len == 0 or seq_len < tgt_len:
-            continue
-
-        # Pobieramy prawdopodobieństwa dla tej próbki
-        seq_probs = probs[:seq_len, b, :]
-
-        # Target indices dla tej próbki
-        tgt_start = targets[:b].sum() if b > 0 else 0
-        tgt_indices = targets[tgt_start:tgt_start + tgt_len]
-
-        # Agregacja przez soft attention alignment
-        segment_size = seq_len / tgt_len
-
-        sample_loss = 0.0
-        for i, tgt_idx in enumerate(tgt_indices):
-            # Pozycja centralna dla tego znaku
-            center = (i + 0.5) * segment_size
-
-            # Soft window wokół centrum (Gaussian weights)
-            positions = torch.arange(seq_len, dtype=torch.float32, device=device)
-            distances = (positions - center) ** 2
-            attention_weights = torch.exp(-distances / (2 * (segment_size / 2) ** 2))
-            attention_weights = attention_weights / attention_weights.sum()
-
-            # Agregowane prawdopodobieństwa dla tego znaku
-            char_probs = (seq_probs * attention_weights.unsqueeze(1)).sum(dim=0)  # [C]
-
-            # Cross-entropy dla tego znaku
-            char_loss = -torch.log(char_probs[tgt_idx] + 1e-8)
-            sample_loss += char_loss
-
-        total_loss += sample_loss / tgt_len
-        valid_samples += 1
-
-    if valid_samples == 0:
-        return torch.tensor(0.0, device=device, requires_grad=True)
-
-    if reduction == 'mean':
-        return total_loss / valid_samples
-    return total_loss
-
-
-def focal_ace_loss(log_probs, targets, input_lengths, target_lengths, gamma=2.0, reduction='mean'):
-    """ Focal ACE Loss - Łączy ACE z focal weighting.
-        Zoptymalizowana pod kątem typowania i stabilności numerycznej. """
-    device = log_probs.device
-
-    # Obliczamy bazową stratę ACE
-    base_loss = ace_loss(log_probs, targets, input_lengths, target_lengths, reduction='none')
-
-    # Normalizacja przez długość (kluczowe, by długie słowa nie dominowały)
-    t_lengths = target_lengths.to(device).float().clamp(min=1.0)
-    norm_loss = base_loss / t_lengths
-
-    # Obliczanie wag fokalnych
-    p: torch.Tensor = torch.exp(torch.neg(norm_loss))
-
-    # Tworzymy stałe jako Tensory
-    one = torch.as_tensor(1.0, device=device, dtype=norm_loss.dtype)
-    gamma_t = torch.as_tensor(gamma, device=device, dtype=norm_loss.dtype)
-
-    # Zabezpieczenie przed ujemną podstawą potęgi w wyniku błędów float
-    focal_weight = torch.pow(torch.clamp(one - p, min=1e-6), gamma_t)
-
-    # Obliczamy mnożnik: (1 - p) ^ gamma (strata fokalna - im model jest pewniejszy, tym bardziej wygasza wagę łatwych próbek).
-    focal_weight = torch.pow(one - p, gamma_t)
-
-    # Nakładamy wagę fokalną na bazową stratę
-    focal_weighted = focal_weight * norm_loss
-
-    # Redukcja
-    if reduction == 'mean':
-        return focal_weighted.mean()
-    elif reduction == 'sum':
-        return focal_weighted.sum()
-    return focal_weighted
-
-
-def focal_ctc_loss(log_probs, targets, input_lengths, target_lengths, gamma=2.0, reduction='mean'):
-    """ Strata fokalna zmusza sieć do ignorowania rzeczy, które już potrafi, i skupienia 100% swojej
-        uwagi na przypadkach, z którymi sobie nie radzi. """
-    device = log_probs.device
-    raw_loss = torch.nn.CTCLoss(blank=0, zero_infinity=True, reduction='none')(
-        log_probs, targets, input_lengths, target_lengths
-    )
-
-    norm_loss = raw_loss / target_lengths.to(device).clamp(min=1).float()
-    
-    # Prawdopodobieństwo 'p' wyliczone z normalizowanej straty
-    p = torch.exp(-norm_loss)
-    
-    # Standardowy mnożnik fokalny bez ucinania
-    gamma_tensor = torch.tensor(gamma, device=device)
-    focal_multiplier = torch.pow(torch.clamp(1.0 - p, min=1e-6), gamma_tensor) # Zabezpieczenie przed NaN
-    
-    focal_loss = focal_multiplier * norm_loss
-
-    if reduction == 'mean':
-        return focal_loss.mean()
-    return focal_loss
-
-
 def inter_class_separation_loss(features, labels, margin=0.5):
     """ Inter-Class Separation Loss — wymusza minimalny odstęp między klasami.
         Dla HCR jest lepsze niż triplet loss, bo:
@@ -1700,114 +1112,6 @@ def inter_class_separation_loss(features, labels, margin=0.5):
     close_pairs = distances[mask]
 
     return torch.relu(margin - close_pairs).mean()
-    
-
-def decode_with_per_char_confidence(outputs, encoder, noise_threshold=0.1):
-    """ Dekodowanie , które używa ważonej pewności, aby uniknąć zaniżania wyniku przez klatki brzegowe. """
-    probs = torch.softmax(outputs, dim=2).permute(1, 0, 2).cpu().detach().numpy()
-
-    batch_results = []
-    for b in range(probs.shape[0]):
-        word_data = []
-        curr_probs = []
-        curr_indices = []
-        last_idx = -1
-
-        for t in range(probs.shape[1]):
-            p_t = probs[b, t]
-            idx = np.argmax(p_t)
-            prob = p_t[idx]
-
-            if idx == 0:  # Blank
-                if last_idx > 0 and curr_probs:
-                    # Bierzemy pod uwagę tylko klatki powyżej noise_threshold, stosujemy Power Mean (suma kwadratów / suma wartości)
-                    p_array = np.array(curr_probs)
-
-                    # Wymuszenie float() przed operatorem dzielenia
-                    robust_conf = float(np.sum(p_array ** 2)) / float(np.sum(p_array))
-
-                    word_data.append({
-                        "char": encoder.num_to_char[last_idx],
-                        "conf": robust_conf,  # Zmienna jest już czystym floatem
-                        "t_start": curr_indices[0],
-                        "t_end": curr_indices[-1]
-                    })
-                    curr_probs, curr_indices = [], []
-                last_idx = 0
-                continue
-
-            if idx == last_idx:
-                curr_probs.append(prob)
-                curr_indices.append(t)
-            else:
-                if last_idx > 0 and curr_probs:
-                    p_array = np.array(curr_probs)
-
-                    robust_conf = float(np.sum(p_array ** 2)) / float(np.sum(p_array))
-
-                    word_data.append({
-                        "char": encoder.num_to_char[last_idx],
-                        "conf": robust_conf,
-                        "t_start": curr_indices[0],
-                        "t_end": curr_indices[-1]
-                    })
-
-                curr_probs = [prob]
-                curr_indices = [t]
-                last_idx = idx
-
-        if last_idx > 0 and curr_probs:
-            p_array = np.array(curr_probs)
-
-            robust_conf = float(np.sum(p_array ** 2)) / float(np.sum(p_array))
-
-            word_data.append({
-                "char": encoder.num_to_char[last_idx],
-                "conf": robust_conf,
-                "t_start": curr_indices[0],
-                "t_end": curr_indices[-1]
-            })
-
-        batch_results.append(word_data)
-    return batch_results
-
-
-def get_focal_gamma_schedule(epoch, total_epochs, start_gamma=2.5, end_gamma=1.5):
-    """ Harmonogram gamma dla focal loss — zmniejsza się w trakcie treningu.
-        Wyższa gamma na początku (silniejszy focus na hard samples),
-        niższa pod koniec (bardziej równomierne uczenie). """
-    progress = epoch / max(1, total_epochs)
-    return start_gamma - (start_gamma - end_gamma) * progress
-
-
-def predict_with_tta(model, image, encoder, num_augmentations=3):
-    """ Test Time Augmentation dla walidacji — uśrednia predykcje z kilku lekkich augmentacji. Zwiększa pewność predykcji. """
-    model.eval()
-    predictions = []
-
-    with torch.no_grad():
-        # Oryginalna predykcja
-        logits = model(image)
-        logits = logits[0] if isinstance(logits, (tuple, list)) else logits
-        predictions.append(torch.softmax(logits.float(), dim=-1))
-
-        # Augmentowane wersje
-        for _ in range(num_augmentations):
-            aug_image = image.clone()
-            
-            # Poprawna aplikacja szumu do znormalizowanego tensora (bez destrukcyjnego clampowania)
-            brightness_shift = torch.randn(1).item() * 0.1 * (1.0 / IAM_STD[0])
-            aug_image = aug_image + brightness_shift
-
-            logits_aug = model(aug_image)
-            logits_aug = logits_aug[0] if isinstance(logits_aug, (tuple, list)) else logits_aug
-            predictions.append(torch.softmax(logits_aug.float(), dim=-1))
-
-    # Uśrednienie prawdopodobieństw i powrót do log_probs
-    avg_probs = torch.stack(predictions).mean(dim=0)
-    avg_log_probs = torch.log(avg_probs + 1e-8)
-
-    return avg_log_probs
 
 
 def evaluate_loss_only(model, loader, device, encoder, use_tta=False, use_focal=False, focal_gamma=2.0):
@@ -1817,10 +1121,10 @@ def evaluate_loss_only(model, loader, device, encoder, use_tta=False, use_focal=
     batches = 0
 
     desc_str = "Walidacja (TTA)" if use_tta else "Walidacja"
-    
+
     # Tworzymy szybki zbiór dozwolonych znaków, by filtrować w locie
     valid_vocab = set(encoder.char_to_num.keys())
-    
+
     with tqdm(loader, desc=desc_str, leave=False, dynamic_ncols=True, colour='green') as pbar:
         with torch.no_grad():
             for batch in pbar:
@@ -1828,31 +1132,38 @@ def evaluate_loss_only(model, loader, device, encoder, use_tta=False, use_focal=
                     continue
 
                 try:
-                    images = batch[0].to(device)
+                    raw_images = batch[0]
                     raw_text_labels = batch[1]
-                    valid_widths = batch[3] if len(batch) > 3 else None
-                    
-                    # Usuwanie niedozwolonych znaków z etykiet
-                    text_labels = []
-                    for lbl in raw_text_labels:
-                        clean_lbl = "".join([c for c in str(lbl) if c in valid_vocab])
-                        text_labels.append(clean_lbl)
-                        
-                    # Jeśli wszystkie napisy w batchu okazały się pustymi po wyczyszczeniu, pomijamy paczkę
-                    if all(len(t) == 0 for t in text_labels):
-                        del images
-                        continue
+                    raw_valid_widths = batch[3] if len(batch) > 3 else [raw_images.size(-1)] * raw_images.size(0)
 
                     # Ochrona przed uszkodzonymi (za małymi) obrazami
-                    if images.size(-1) < 4:  # Minimalna szerokość dla warstw konwolucyjnych
+                    if raw_images.size(-1) < 4:  # Minimalna szerokość dla warstw konwolucyjnych
                         tqdm.write(f"[{now()}] Ostrzeżenie: Znaleziono obraz węższy niż 4 piksele. Pomijam.")
-                        del images
                         continue
+
+                    # Usuwanie niedozwolonych znaków z etykiet i filtrowanie pustych próbek
+                    valid_images = []
+                    text_labels = []
+                    valid_widths = []
+                    for img, lbl, w in zip(raw_images, raw_text_labels, raw_valid_widths):
+                        clean_lbl = "".join([c for c in str(lbl).strip() if c in valid_vocab])
+                        if len(clean_lbl) == 0:
+                            continue
+                        valid_images.append(img)
+                        text_labels.append(clean_lbl)
+                        valid_widths.append(int(w))
+
+                    # Jeśli wszystkie napisy w batchu okazały się pustymi po wyczyszczeniu, pomijamy paczkę
+                    if not valid_images:
+                        continue
+
+                    images = torch.stack(valid_images).to(device)
 
                 except RuntimeError as re:
                     if "out of memory" in str(re).lower():
                         tqdm.write(f"[{now()}] Krytyczny błąd VRAM: OOM podczas walidacji. Czyszczę cache i pomijam.")
-                        if 'images' in locals(): del images
+                        if 'images' in locals():
+                            del images
                         torch.cuda.empty_cache()
                     else:
                         tqdm.write(f"[{now()}] Błąd wykonania PyTorch: {re}")
@@ -1864,56 +1175,76 @@ def evaluate_loss_only(model, loader, device, encoder, use_tta=False, use_focal=
                     tqdm.write(f"[{now()}] Nieoczekiwany błąd ładowania ({type(e).__name__}): {e}")
                     continue
 
+                # Przygotowanie danych dla CTC Loss
                 targets, target_lengths = encoder.encode_text(text_labels)
                 targets = targets.to(device)
                 target_lengths = target_lengths.to(device)
 
-                if use_tta and images.size(0) == 1:
-                    log_probs = predict_with_tta(model, images, encoder, num_augmentations=2)
-                else:
-                    output = model(images)
-                    raw_logits = output[0] if isinstance(output, (tuple, list)) else output
-                    log_probs = torch.nn.functional.log_softmax(raw_logits.float(), dim=-1)
+                # Dekodowanie logitów i obliczanie logarytmów prawdopodobieństwa
+                output = model(images)
+                raw_logits = output[0] if isinstance(output, (tuple, list)) else output
+                log_probs = torch.nn.functional.log_softmax(raw_logits.float(), dim=-1)
 
+                # Permutacja wymiarów, jeśli log_probs ma nieoczekiwany kształt
                 if log_probs.shape[0] == images.size(0) and log_probs.shape[1] > images.size(0):
                     log_probs = log_probs.permute(1, 0, 2)
 
+                # Obliczanie długości sekwencji i batch_size
                 T_dim = log_probs.size(0)
                 batch_size = images.size(0)
 
                 # Zbyt długi tekst w stosunku do szerokości obrazu
                 if target_lengths.max() > T_dim:
                     del images, targets, target_lengths, log_probs
-                    if 'output' in locals(): del output
+                    if 'output' in locals():
+                        del output
+                    if 'raw_logits' in locals():
+                        del raw_logits
                     continue
 
                 if valid_widths is not None:
-                    input_lengths = torch.tensor([w // 2 for w in valid_widths], dtype=torch.long, device=device)
-                    input_lengths = torch.max(input_lengths, target_lengths) # CTCLoss zginie, jeśli sequence length < target length
+                    input_lengths = torch.tensor(
+                        [max(1, min((w + 1) // 2, T_dim)) for w in valid_widths],
+                        dtype=torch.long,
+                        device=device
+                    )
+                    input_lengths = torch.max(input_lengths, target_lengths)  # CTCLoss zginie, jeśli sequence length < target length
                     input_lengths = torch.clamp(input_lengths, max=T_dim)
                 else:
-                    input_lengths = torch.full(size=(batch_size,), fill_value=T_dim, dtype=torch.long).to(device)
+                    input_lengths = torch.full(size=(batch_size,), fill_value=T_dim, dtype=torch.long, device=device)
 
-                # Dynamiczny wybór funkcji straty dopasowany do bieżącego trybu treningu
-                if use_focal:
-                    loss = focal_ctc_loss(log_probs, targets, input_lengths, target_lengths, gamma=focal_gamma)
-                else:
-                    loss = label_smoothed_ctc_loss(log_probs, targets, input_lengths, target_lengths)
+                # Stała strata CTC do porównywania checkpointów
+                loss = func.ctc_loss(
+                    log_probs,
+                    targets,
+                    input_lengths,
+                    target_lengths,
+                    blank=0,
+                    reduction='none',
+                    zero_infinity=True,
+                )
 
-                if torch.isnan(loss) or torch.isinf(loss):
-                    del images, targets, target_lengths, log_probs
-                    if 'output' in locals(): del output
+                loss_flat = loss.reshape(-1)
+                finite_mask = torch.isfinite(loss_flat)
+                if not finite_mask.any():
+                    del images, targets, target_lengths, log_probs, input_lengths, loss, loss_flat, finite_mask
+                    if 'output' in locals():
+                        del output
+                    if 'raw_logits' in locals():
+                        del raw_logits
                     continue
 
-                current_loss = loss.item()
+                current_loss = float(loss_flat[finite_mask].mean().item())
                 total_loss += current_loss
                 batches += 1
 
                 pbar.set_postfix({'batch_loss': f"{current_loss:.4f}"})
 
-                del images, targets, target_lengths, log_probs, input_lengths, loss
-                if 'output' in locals(): del output
-                if 'raw_logits' in locals(): del raw_logits
+                del images, targets, target_lengths, log_probs, input_lengths, loss, loss_flat, finite_mask
+                if 'output' in locals():
+                    del output
+                if 'raw_logits' in locals():
+                    del raw_logits
 
         if batches == 0:
             return float('inf')
@@ -1922,99 +1253,187 @@ def evaluate_loss_only(model, loader, device, encoder, use_tta=False, use_focal=
 
 
 def evaluate_full_metrics(model, loader, device, encoder, decoder=None):
-    """ Pełna ewaluacja CER/WER z optymalnym wyliczaniem dystansu edycyjnego znak po znaku. """
+    """ Pełna ewaluacja CER/WER z podziałem na długość słów, język (EN/PL) oraz polskie znaki diakrytyczne. """
     model.eval()
+    polish_diacritics = set("ĄĆĘŁŃÓŚŹŻąćęłńóśźż")
+
+    def _empty_bucket():
+        return {'dist': 0, 'chars': 0, 'words': 0, 'err_words': 0}
+
+    def _finalize_bucket(bucket):
+        cer = (bucket['dist'] / max(1, bucket['chars'])) * 100.0
+        wer = (bucket['err_words'] / max(1, bucket['words'])) * 100.0
+        return {
+            **bucket,
+            'cer': round(cer, 4),
+            'wer': round(wer, 4),
+        }
+
+    def _detect_lang(ds):
+        while isinstance(ds, Subset):
+            ds = ds.dataset
+        if isinstance(ds, PolishSyntheticDataset) or 'polish' in getattr(ds, 'name', '').lower():
+            return 'polish'
+        return 'english'
+
     stats = {
-        'short': {'dist': 0, 'chars': 0, 'words': 0, 'err_words': 0},
-        'medium': {'dist': 0, 'chars': 0, 'words': 0, 'err_words': 0},
-        'long': {'dist': 0, 'chars': 0, 'words': 0, 'err_words': 0}
+        'short': _empty_bucket(),
+        'medium': _empty_bucket(),
+        'long': _empty_bucket(),
+    }
+    overall_bucket = _empty_bucket()
+    diacritic_bucket = _empty_bucket()
+    lang_stats = {
+        'english': {'overall': _empty_bucket(), 'short': _empty_bucket(), 'medium': _empty_bucket(), 'long': _empty_bucket()},
+        'polish': {'overall': _empty_bucket(), 'short': _empty_bucket(), 'medium': _empty_bucket(), 'long': _empty_bucket()},
     }
 
-    evaluated_samples = 0
+    if isinstance(loader.dataset, ConcatDataset):
+        eval_streams = [
+            (
+                _detect_lang(sub_ds),
+                DataLoader(
+                    sub_ds,
+                    batch_size=loader.batch_size or 1,
+                    shuffle=False,
+                    collate_fn=loader.collate_fn,
+                    num_workers=0,
+                ),
+            )
+            for sub_ds in loader.dataset.datasets
+        ]
+    else:
+        eval_streams = [(_detect_lang(loader.dataset), loader)]
+
     max_debug_samples = 50000
     valid_vocab = set(encoder.char_to_num.keys())
+    last_debug_pairs = {}
 
     with torch.no_grad():
-        for i, batch in enumerate(tqdm(loader, desc="Ewaluacja", ncols=100)):
-            if batch is None: continue
-            
-            try:
-                images = batch[0].to(device)
-                raw_text_labels = batch[1]
-                
-                # Filtrowanie Ground Truth z nieznanych znaków
-                text_labels = []
-                for lbl in raw_text_labels:
-                    clean_lbl = "".join([c for c in str(lbl) if c in valid_vocab])
-                    text_labels.append(clean_lbl)
-                    
-                if all(len(t) == 0 for t in text_labels):
-                    del images
+        for lang_key, sub_loader in eval_streams:
+            evaluated_samples = 0
+            for i, batch in enumerate(tqdm(sub_loader, desc=f"Ewaluacja [{lang_key.upper()}]", ncols=100)):
+                if batch is None:
                     continue
 
-                if images.size(-1) < 4:
-                    del images
-                    continue
+                try:
+                    images = batch[0].to(device)
+                    raw_text_labels = batch[1]
 
-                output = model(images)
-                log_probs = output[0] if isinstance(output, (tuple, list)) else output
-                
-                if log_probs.dim() == 3 and log_probs.shape[0] == images.size(0):
-                    log_probs = log_probs.permute(1, 0, 2)
+                    text_labels = []
+                    for lbl in raw_text_labels:
+                        clean_lbl = "".join([c for c in str(lbl) if c in valid_vocab])
+                        text_labels.append(clean_lbl)
 
-                if decoder:
-                    preds = encoder.decode_beam_search(log_probs, decoder)
-                else:
-                    preds, _ = encoder.decode_greedy(log_probs)
-                    
-            except RuntimeError as re:
-                if "out of memory" in str(re).lower():
-                    tqdm.write(f"Ekstremalny obraz zablokował VRAM na batchu {i}. Pomięcie.")
-                    if 'images' in locals(): del images
-                    if 'output' in locals(): del output
-                    if 'log_probs' in locals(): del log_probs
+                    if all(len(t) == 0 for t in text_labels):
+                        del images
+                        continue
+
+                    if images.size(-1) < 4:
+                        del images
+                        continue
+
+                    output = model(images)
+                    raw_logits = output[0] if isinstance(output, (tuple, list)) else output
+                    log_probs = torch.nn.functional.log_softmax(raw_logits.float(), dim=-1)
+
+                    if log_probs.dim() == 3 and log_probs.shape[0] == images.size(0) and log_probs.shape[1] != images.size(0):
+                        log_probs = log_probs.permute(1, 0, 2)
+
+                    if decoder:
+                        preds = encoder.decode_beam_search(log_probs, decoder)
+                    else:
+                        preds, _ = encoder.decode_greedy(log_probs)
+
+                except RuntimeError as re:
+                    if "out of memory" in str(re).lower():
+                        tqdm.write(f"Ekstremalny obraz zablokował VRAM na batchu {i} ({lang_key}). Pomięcie.")
+                        if 'images' in locals():
+                            del images
+                        if 'output' in locals():
+                            del output
+                        if 'raw_logits' in locals():
+                            del raw_logits
+                        if 'log_probs' in locals():
+                            del log_probs
+                        torch.cuda.empty_cache()
+                        continue
+                    else:
+                        raise re
+
+                batch_debug_set = False
+                for gt_word, pred_word in zip(text_labels, preds):
+                    gt_str = str(gt_word).strip()
+                    pred_str = str(pred_word).strip()
+                    if not gt_str:
+                        continue
+
+                    if not batch_debug_set:
+                        last_debug_pairs[lang_key] = (gt_str, pred_str)
+                        batch_debug_set = True
+
+                    evaluated_samples += 1
+                    length = len(gt_str)
+                    cat = 'short' if length < 5 else ('medium' if length < 9 else 'long')
+                    dist = edit_distance(gt_str, pred_str)
+                    is_err = 1 if dist > 0 else 0
+
+                    for bucket in (stats[cat], overall_bucket, lang_stats[lang_key]['overall'], lang_stats[lang_key][cat]):
+                        bucket['chars'] += length
+                        bucket['dist'] += dist
+                        bucket['words'] += 1
+                        bucket['err_words'] += is_err
+
+                    if any(c in polish_diacritics for c in gt_str):
+                        diacritic_bucket['chars'] += length
+                        diacritic_bucket['dist'] += dist
+                        diacritic_bucket['words'] += 1
+                        diacritic_bucket['err_words'] += is_err
+
+                if evaluated_samples >= max_debug_samples and lang_stats[lang_key]['long']['chars'] > 0:
+                    curr_cer = (lang_stats[lang_key]['long']['dist'] / lang_stats[lang_key]['long']['chars']) * 100
+                    if curr_cer > 95.0:
+                        tqdm.write(f"CER ({lang_key}) zbliżone do 100% ({curr_cer:.2f}%). Przerywam wczesną ewaluację.")
+                        break
+
+                del images, output, raw_logits, log_probs
+                if i % 50 == 0:
                     torch.cuda.empty_cache()
-                    continue
-                else:
-                    raise re
 
-            for gt_word, pred_word in zip(text_labels, preds):
-                gt_str = str(gt_word).strip()
-                pred_str = str(pred_word).strip()
-                
-                evaluated_samples += 1
+    for lang_key in ('english', 'polish'):
+        l_overall = lang_stats[lang_key]['overall']
+        if l_overall['words'] == 0:
+            continue
+        tqdm.write(f"\nRaport na słowach — {lang_key.upper()}")
+        tqdm.write(f"{'KATEGORIA':>12} | {'CER [%]':>10} | {'WER [%]':>10} | {'PRÓBEK':>10}")
+        for cat in ('short', 'medium', 'long', 'overall'):
+            data = lang_stats[lang_key][cat]
+            cer = (data['dist'] / max(1, data['chars'])) * 100
+            wer = (data['err_words'] / max(1, data['words'])) * 100
+            tqdm.write(f"{cat.upper():>12} | {cer:10.2f} | {wer:10.2f} | {data['words']:>10}")
+        if lang_key in last_debug_pairs:
+            tqdm.write(f"DEBUG [{lang_key.upper()}]: GT: {last_debug_pairs[lang_key][0]} | PRED: {last_debug_pairs[lang_key][1]}")
 
-                length = len(gt_str)
-                cat = 'short' if length < 5 else ('medium' if length < 9 else 'long')
-                dist = edit_distance(gt_str, pred_str)
-                
-                stats[cat]['chars'] += length
-                stats[cat]['dist'] += dist
-                stats[cat]['words'] += 1
-                if dist > 0:
-                    stats[cat]['err_words'] += 1
+    if diacritic_bucket['words'] > 0:
+        d_cer = (diacritic_bucket['dist'] / max(1, diacritic_bucket['chars'])) * 100
+        d_wer = (diacritic_bucket['err_words'] / max(1, diacritic_bucket['words'])) * 100
+        tqdm.write(f"\nPOLSKIE DIAKRYTYKI | CER: {d_cer:.2f}% | WER: {d_wer:.2f}% | PRÓBEK: {diacritic_bucket['words']}")
 
-            if evaluated_samples >= max_debug_samples and stats['long']['chars'] > 0:
-                curr_cer = (stats['long']['dist'] / stats['long']['chars']) * 100
-                if curr_cer > 95.0:
-                    tqdm.write(f"CER zbliżone do 100% ({curr_cer:.2f}%). Przerywam wczesną ewaluację.")
-                    break
-            
-            del images, output, log_probs
-            if i % 50 == 0:
-                torch.cuda.empty_cache()
-
-    tqdm.write(f"Pełny raport na słowach")
+    tqdm.write("\nPełny raport łączny (EN + PL)")
     tqdm.write(f"{'KATEGORIA':>12} | {'CER [%]':>10} | {'WER [%]':>10} | {'PRÓBEK':>10}")
     for cat in ['short', 'medium', 'long']:
         data = stats[cat]
         cer = (data['dist'] / max(1, data['chars'])) * 100
         wer = (data['err_words'] / max(1, data['words'])) * 100
         tqdm.write(f"{cat.upper():>12} | {cer:10.2f} | {wer:10.2f} | {data['words']:>10}")
-    
-    if 'text_labels' in locals() and 'preds' in locals() and len(text_labels) > 0 and len(preds) > 0:
-        tqdm.write(f"DEBUG: GT: {text_labels[0]} | PRED: {preds[0]}")
-    
+
+    stats['overall'] = _finalize_bucket(overall_bucket)
+    stats['polish_diacritics'] = _finalize_bucket(diacritic_bucket)
+    stats['by_language'] = {
+        lang_key: {cat: _finalize_bucket(bucket) for cat, bucket in buckets.items()}
+        for lang_key, buckets in lang_stats.items()
+    }
+
     return stats
 
 
@@ -2040,7 +1459,13 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
     # flatten_parameters wystarczy raz przed epoką
     model.rnn.flatten_parameters()
 
+    # Uodparniamy model na pominięcia batchy z powodu OOM lub pustych danych
     total_loss = 0.0
+    processed_batches = 0
+    accum_count = 0
+    acc_steps_int = max(1, int(acc_steps))
+    use_amp = (scaler is not None) and (torch.device(device).type == 'cuda')
+    amp_device = 'cuda' if use_amp else 'cpu'
 
     step_lrs_list = []
     step_moms_list = []
@@ -2055,8 +1480,8 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
         for i, batch in enumerate(loop):
             if batch is None: continue
 
-            # Dynamiczny podgląd średniej straty z dotychczasowych kroków
-            running_avg_loss = total_loss / max(1, i)
+            # Dynamiczny podgląd średniej straty wyłącznie po poprawnych batchach
+            running_avg_loss = total_loss / max(1, processed_batches)
             loop.set_postfix({
                 'Avg_Loss': f"{running_avg_loss:.3f}"
             })
@@ -2072,34 +1497,45 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
             raw_categories = batch[2] if len(batch) > 2 else ['short'] * len(raw_images)
             raw_valid_widths = batch[3] if len(batch) > 3 else [int(img.shape[-1]) for img in raw_images]
 
-            # Dynamiczne wyliczanie kategorii oraz filtrowanie pustych tekstów
+            # Dynamiczne wyliczanie kategorii oraz filtrowanie znaków spoza słownika
             valid_batch_data = []
-            valid_input_lengths = []
+            valid_widths_filtered = []
+            targets_list = []
+            target_lengths_list = []
             for img, lbl, cat, w in zip(raw_images, raw_text_labels, raw_categories, raw_valid_widths):
-                lbl_clean = lbl.strip()
-                if len(lbl_clean) == 0:
+                lbl_clean = "".join(c for c in str(lbl).strip() if c in encoder.char_to_num)
+                if not lbl_clean:
                     continue
-                
-                # Przypisywanie kategorii na podstawie długości napisu
+
+                # Przypisywanie kategorii z evaluate_full_metrics
                 if len(lbl_clean) < 5:
                     actual_cat = 'short'
-                elif len(lbl_clean) < 10:
+                elif len(lbl_clean) < 9:
                     actual_cat = 'medium'
                 else:
                     actual_cat = 'long'
-                    
+
+                # Dodajemy tylko próbki z co najmniej jednym znakiem w słowniku i od razu kodujemy etykietę
+                encoded = [encoder.char_to_num[c] for c in lbl_clean]
+
+                # Zapisujemy obraz, czystą etykietę i kategorię do valid_batch_data oraz szerokość do valid_widths_filtered
                 valid_batch_data.append((img, lbl_clean, actual_cat))
+                valid_widths_filtered.append(int(w))
 
-                """ W trakcie treningu sieci zmniejszamy szerokość tylko raz, w 1 warstwie, żeby model widział wąskie znaki. """
-                valid_input_lengths.append(w // 2)
+                # Doklejamy indeksy znaków do targets_list i długość sekwencji do target_lengths_list dla CTCLoss
+                targets_list.extend(encoded)
+                target_lengths_list.append(len(encoded))
 
-            # Zabezpieczenie przed pustym batchem po filtracji
-            if not valid_batch_data: continue
+            # Zabezpieczenie przed pustym batchem po filtracji słownika
+            if not valid_batch_data:
+                continue
 
             # Rekonstrukcja tensorów i list dla modeli i OHEM
             images = torch.stack([x[0] for x in valid_batch_data]).to(device)
             text_labels = [x[1] for x in valid_batch_data]
             categories = [x[2] for x in valid_batch_data]
+            targets = torch.tensor(targets_list, dtype=torch.long, device=device)
+            target_lengths = torch.tensor(target_lengths_list, dtype=torch.long, device=device)
 
             # Kodowanie etykiet na poziomie znaków dla CTC Loss
             targets_list = []
@@ -2116,8 +1552,8 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
                 continue
 
             # Forward pass z wykorzystaniem AMP
-            with torch.amp.autocast('cuda', enabled=(scaler is not None), dtype=torch.bfloat16):
-                # Pobieramy kontekst (cechy głębokie z transformera/RNN) za pomocą return_context
+            with torch.amp.autocast(device_type=amp_device, enabled=use_amp, dtype=torch.bfloat16):
+                # Pobieramy kontekst (cechy głębokie z RNN) za pomocą return_context
                 output = model(images, return_context=use_contrastive)
 
             # Bezpieczne rozpakowanie uwzględniające typ wyjścia modelu
@@ -2136,55 +1572,51 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
 
             # Float32 dla ochrony przed underflow, zapobiega eksplozji gradientów
             preds_fp32 = preds_half.float()
-            
+
             # Przetworzone wyjście pod funkcje straty
-            log_preds = torch.nn.functional.log_softmax(preds_half.float(), dim=-1)
-        
-            """ Usunąłem stąd karanie za spacje, CRNN otrzymuje czyste logity, a nie zmodyfikowane prawdopodobieństwa. Kara za spacje, będzie dopiero na poziomie etykiet. """
+            log_preds = torch.nn.functional.log_softmax(preds_fp32, dim=-1)
 
             T_dim = log_preds.size(0)
 
-            # Obliczanie strat (CTC/ACE)
+            # W trakcie treningu sieci zmniejszamy szerokość tylko raz, w 1 warstwie, żeby model widział wąskie znaki.
+            valid_input_lengths = [
+                max(1, min((w + 1) // 2, T_dim))
+                for w in valid_widths_filtered
+            ]
+
+            # Obliczanie strat (czyste CTCLoss + opcjonalny maskowany label smoothing)
             input_lengths = torch.tensor(valid_input_lengths, dtype=torch.long, device=device)
-            input_lengths = torch.max(input_lengths, target_lengths) # Na wypadek, jakiegoś błędu, gdyby była zbyt mała ramka
+            input_lengths = torch.max(input_lengths, target_lengths)
             input_lengths = torch.clamp(input_lengths, max=T_dim)
 
-            
-            # Standardowa ścieżka dla modelu CRNN
-            if use_focal:
-                batch_losses = focal_ctc_loss(
-                    log_preds, targets, input_lengths, target_lengths,
-                    gamma=focal_gamma, reduction='none'
-                )
-            else:
-                batch_losses = label_smoothed_ctc_loss(
-                    log_preds, targets, input_lengths, target_lengths,
-                    smoothing=label_smoothing, reduction='none'
-                )
-                batch_losses = batch_losses / target_lengths.to(device).clamp(min=1).float()
-
-            # Ważenie straty na podstawie kategorii (np. polskie znaki diakrytyczne)
-            batch_weights = torch.tensor(
-                [cat_weights.get(x[2], 1.0) for x in valid_batch_data],
-                dtype=torch.float32, device=device
+            batch_losses = torch.nn.functional.ctc_loss(
+                log_preds, targets, input_lengths, target_lengths,
+                blank=0, reduction='none', zero_infinity=True
             )
-            weighted_losses = batch_losses * batch_weights
 
-            # Filtrowanie wyników: skończone, niezerowe i nieeksplodujące (< 500)
-            finite_mask = torch.isfinite(weighted_losses) & (weighted_losses > 1e-5)
+            # Jedna ścieżka label smoothing wykluczająca klatki paddingu
+            if label_smoothing > 0.0:
+                time_idx = torch.arange(T_dim, device=device).unsqueeze(1)
+                valid_time_mask = time_idx < input_lengths.unsqueeze(0)
+                uniform_sum = (-log_preds.mean(dim=-1)).masked_fill(~valid_time_mask, 0.0).sum(dim=0)
+                uniform_penalty = uniform_sum / input_lengths.clamp(min=1).float()
+                batch_losses = (1.0 - label_smoothing) * batch_losses + label_smoothing * uniform_penalty
 
-            if not finite_mask.any():
-                optimizer.zero_grad(set_to_none=True)
-                continue
-
-            loss_main = weighted_losses[finite_mask].mean()
-            loss = loss_main
-
-            """ Regularyzacja entropijna - zmusza to sieć do bycia ostrożniejszą i zachowania większego wahania rozkładu 
-                (bądź wyboru tokenu [blank]), jeśli nie posiada twardych dowodów wizualnych.  """
-            probs_for_ent = torch.exp(log_preds)
-            entropy = -torch.sum(probs_for_ent * log_preds, dim=-1).mean()
-            loss = loss - 0.0005 * entropy
+            # Ważona redukcja straty per próbka z uwzględnieniem kategorii i polskich znaków diakrytycznych
+            polish_diacritics = set("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ")
+            sample_weights = torch.tensor(
+                [
+                    cat_weights["polish_diacritic"]
+                    if ("polish_diacritic" in cat_weights and any(c in polish_diacritics for c in txt))
+                    else cat_weights.get(cat, 1.0)
+                    for txt, cat in zip(text_labels, categories)
+                ],
+                dtype=torch.float32,
+                device=device,
+            )
+            weighted_losses = batch_losses * sample_weights
+            del sample_weights
+            loss = weighted_losses.mean()
 
             # Center Loss i Separation Loss na poziomie znaków
             if (center_criterion is not None and lambda_center > 0) or (lambda_separation > 0 and use_contrastive):
@@ -2231,16 +1663,18 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
                 optimizer.zero_grad(set_to_none=True)
                 if center_criterion is not None and optimizer_center is not None:
                     optimizer_center.zero_grad(set_to_none=True)
+                accum_count = 0
 
                 loop.set_postfix({'Loss': "NaN w Aux!"})
                 continue
 
             # Wsteczna propagacja
-            loss_to_step = loss / acc_steps
+            loss_to_step = loss / acc_steps_int
             loss_to_step.backward()
+            accum_count += 1
 
-            # Optymalizacja
-            if (i + 1) % int(acc_steps) == 0 or (i + 1) == total_batches:
+            # Optymalizacja po zebraniu pełnego okna poprawnych batchy
+            if accum_count >= acc_steps_int:
                 # Ucinamy gradienty do 5, żeby nie rosły w nieskończoność
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
                 optimizer.step()
@@ -2255,8 +1689,10 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
                     ema_model.update_parameters(model)
                 if scheduler is not None:
                     scheduler.step()
+                accum_count = 0
 
             total_loss += loss.item()
+            processed_batches += 1
             loop.set_postfix({'Loss': f"{loss.item():.3f}"})
 
             # Logowanie do TensorBoard co 50 batchy
@@ -2266,23 +1702,48 @@ def train_one_epoch(model, loader, optimizer, scaler, device, encoder, cat_weigh
 
             # Usuwamy duże tensory, które nie są już potrzebne w tej iteracji (sekcja czyszczenia pamięci)
             del images, targets, target_lengths, output, preds_fp32, log_preds, batch_losses, weighted_losses
-            
+
+            # Usuwamy zmienne pomocnicze, jeśli istnieją, aby zwolnić pamięć VRAM
             if 'frame_features' in locals(): del frame_features
             if 'embeddings' in locals(): del embeddings
             if 'pooled_features' in locals(): del pooled_features
             if 'char_labels' in locals(): del char_labels
 
-            # Regularne czyszczenie cache'u GPU, aby zapobiec fragmentacji pamięci i OOM podczas długich epok z dużą ilością danych
-            if i % 100 == 0:
-                torch.cuda.empty_cache()
+    # Domknięcie niepełnego okna akumulacji na końcu epoki
+    if accum_count > 0:
+        grad_scale = acc_steps_int / accum_count
+        for p in model.parameters():
+            if p.grad is not None:
+                p.grad.mul_(grad_scale)
 
-    return total_loss / total_batches, step_lrs_list, step_moms_list
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+        if center_criterion is not None and optimizer_center is not None and lambda_center > 0:
+            for p in center_criterion.parameters():
+                if p.grad is not None:
+                    p.grad.mul_(grad_scale)
+            optimizer_center.step()
+            optimizer_center.zero_grad(set_to_none=True)
+
+        if ema_model:
+            ema_model.update_parameters(model)
+        if scheduler is not None:
+            scheduler.step()
+        accum_count = 0
+
+    if processed_batches == 0:
+        tqdm.write(f"[{now()}] Brak poprawnych batchy w epoce {epoch}.")
+        return 0.0, step_lrs_list, step_moms_list
+
+    return total_loss / processed_batches, step_lrs_list, step_moms_list
 
 
 class CenterLoss(nn.Module):
     """ Center Loss - minimalizuje wariancję wewnątrzklasową. 
         Przyciąga wektory cech głębokich do wspólnych, wyuczalnych środków dla każdej klasy. """
-    def __init__(self, num_classes=94, feat_dim=128, device=torch.device('cuda')):
+    def __init__(self, num_classes=93, feat_dim=128, device=torch.device('cuda')):
         super(CenterLoss, self).__init__()
         self.num_classes = num_classes
         self.feat_dim = feat_dim
@@ -2311,145 +1772,6 @@ class CenterLoss(nn.Module):
         # Sumowanie i uśrednianie straty
         loss = dist.clamp(min=1e-12, max=1e+12).sum() / batch_size
         return loss
-
-
-def align_prediction_to_ground_truth(gt_text, pred_text):
-    """ Alignment dla analizy błędów.
-        - difflib: Mapuje znaki oryginału na znaki predykcji, zachowując ich kolejność.
-        - Token [pusty]: Kluczowy znacznik zastępczy.
-            Insertion — model dopisał znak, którego nie ma.
-            Deletion — model pominął/zgubił literę.
-            Substitution — model myli kształty.
-        - Celem jest diagnoza: czy model myli znaki wizualnie (np. 'I' na 'l'), czy je gubi/dopisuje. """
-    matcher = difflib.SequenceMatcher(None, gt_text, pred_text)
-    aligned_gt = []
-    aligned_pred = []
-
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == 'equal':
-            aligned_gt.extend(list(gt_text[i1:i2]))
-            aligned_pred.extend(list(pred_text[j1:j2]))
-        elif tag == 'replace':
-            # Wypełnienie [pusty] wyrównuje długość obu list dla macierzy pomyłek
-            g_part = list(gt_text[i1:i2])
-            p_part = list(pred_text[j1:j2])
-            max_len = max(len(g_part), len(p_part))
-            aligned_gt.extend(g_part + ['[pusty]'] * (max_len - len(g_part)))
-            aligned_pred.extend(p_part + ['[pusty]'] * (max_len - len(p_part)))
-        elif tag == 'insert':
-            aligned_gt.extend(['[pusty]'] * (j2 - j1))
-            aligned_pred.extend(list(pred_text[j1:j2]))
-        elif tag == 'delete':
-            aligned_gt.extend(list(gt_text[i1:i2]))
-            aligned_pred.extend(['[pusty]'] * (i2 - i1))
-
-    return aligned_gt, aligned_pred
-
-
-def plot_confusion_heatmap(y_true, y_pred, title, filename, overwrite=False):
-    """ Ograniczenie do najczęstszych znaków i spłaszczanie słów, żeby zapobiec ArrayMemoryError. """
-    # Wewnątrz metody jest szybciej
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import LogNorm
-
-    full_path = os.path.join(VISUAL_DEBUG_DIR, filename)
-    name, ext = os.path.splitext(filename)
-
-    # Zarządzanie plikami
-    if overwrite:
-        pattern = os.path.join(VISUAL_DEBUG_DIR, f"{name}*{ext}")
-        for old_file in glob.glob(pattern):
-            try:
-                os.remove(old_file)
-            except OSError:
-                pass
-        final_save_path = full_path
-    else:
-        timestamp = time.strftime("%Y%m%d_%H%M%S")
-        final_save_path = os.path.join(VISUAL_DEBUG_DIR, f"{name}_{timestamp}{ext}")
-
-    # Spłaszczanie słów do znaków — bezpieczniejsze dla RAM
-    flat_true = []
-    flat_pred = []
-
-    for t, p in zip(y_true, y_pred):
-        t_str, p_str = str(t), str(p)
-        # Porównujemy znak po znaku (proste wyrównanie do krótszego ciągu)
-        for char_t, char_p in zip(list(t_str), list(p_str)):
-            flat_true.append(char_t)
-            flat_pred.append(char_p)
-
-    # Bierzemy tylko znaki, które realnie występują w GT najczęściej
-    most_common_counts = Counter(flat_true).most_common(100)
-    most_common_chars = [char for char, count in most_common_counts]
-
-    # Filtrowanie list tylko do tych znaków
-    y_t_filtered = []
-    y_p_filtered = []
-    for t, p in zip(flat_true, flat_pred):
-        if t in most_common_chars and p in most_common_chars:
-            y_t_filtered.append(t)
-            y_p_filtered.append(p)
-
-    unique_labels = sorted(list(set(y_t_filtered + y_p_filtered)))
-
-    # Macierz
-    if not unique_labels:
-        tqdm.write(" Brak danych do wygenerowania macierzy pomyłek.")
-        return
-
-    cm = confusion_matrix(y_t_filtered, y_p_filtered, labels=unique_labels)
-
-    # Maska dla zerowych wartości i przekątnej
-    mask = (cm == 0)
-    np.fill_diagonal(mask, True)
-
-    # Dynamiczny rozmiar figury
-    fig_size = max(10, len(unique_labels) * 0.4)
-    plt.figure(figsize=(fig_size + 2, fig_size))
-    sns.set_theme(style="white")
-
-    # Rysowanie
-    try:
-        ax = sns.heatmap(
-            cm,
-            annot=len(unique_labels) < 50,  # Annotacje, tylko jeśli etykiet jest mało
-            fmt='d',
-            cmap='YlOrRd',
-            mask=mask,
-            norm=LogNorm(vmin=1, vmax=max(2, cm.max())),
-            square=True,
-            xticklabels=unique_labels,
-            yticklabels=unique_labels,
-            linewidths=.1,
-            cbar_kws={'shrink': .7, 'label': 'Liczba pomyłek'},
-            annot_kws={"size": 7}
-        )
-    except ValueError as ve:
-        # Niezgodność wymiarów etykiet z macierzą
-        tqdm.write(f"[{now()}] Błąd wymiarów Heatmapy: {ve}. Sprawdź unique_labels (len={len(unique_labels)}).")
-        plt.close()
-        return
-    except RuntimeError as re:
-        # Błędy silnika graficznego
-        tqdm.write(f"[{now()}] Błąd renderowania obrazu: {re}")
-        plt.close()
-        return
-    except Exception as e:
-        tqdm.write(f"[{now()}] Nieoczekiwany błąd Seaborn: {type(e).__name__} - {e}")
-        plt.close()
-        return
-
-    plt.title(f"{title} (Top {len(unique_labels)} znaków)", fontsize=18, fontweight='bold', pad=10)
-    plt.xlabel('Przewidywane (Pred)', fontsize=12, fontweight='bold')
-    plt.ylabel('Prawdziwe (GT)', fontsize=12, fontweight='bold')
-    plt.xticks(rotation=90, fontsize=8)
-    plt.yticks(rotation=0, fontsize=8)
-
-    plt.tight_layout()
-    plt.savefig(final_save_path, dpi=120, bbox_inches='tight')
-    tqdm.write(f"[{time.strftime('%H:%M:%S')}] Macierz pomyłek zapisana: {os.path.basename(final_save_path)}")
-    plt.close()
 
 
 def plot_scheduler(lrs, moms, filename="scheduler_plot.png"):
@@ -2545,7 +1867,6 @@ def get_preds(lp):
     return p_np, indices, m, c
     
 
-
 def get_safe_char_name(c):
     """ W Windows nie można używać niektórych znaków jako nazw folderów. """
     forbidden_mapping = {
@@ -2573,1278 +1894,120 @@ def get_safe_char_name(c):
     return c
 
 
-def save_crop_with_context(crop_img, context_vec, label_char, category, full_probs_vec, source_path, output_root, export_manifest, class_counts, crnn_pred=None):
-    """ Zapis wycinku litery z optymalizacją pod CapsNet i stabilnym pozycjonowaniem. """
-    if crop_img is None or crop_img.size == 0:
-        return
-
-    safe_label = get_safe_char_name(label_char)
-    current_count = class_counts.get(safe_label, 0)
-
-    # Usunięto obcinanie 15% obrazu na wstępie
-    work_img = crop_img.copy()
-    
-    if work_img.size == 0: return
-
-    # Konwersja do Numpy Array (przenoszenie do RAM dla szybkości)
-    work_img_np = work_img.get() if isinstance(work_img, cv.UMat) else work_img
-
-    # Zapewnienie czarnego atramentu na białym tle
-    if float(np.mean(work_img_np)) < 127:
-        work_img_np = cv.bitwise_not(work_img_np)
-
-    # Lepszy kontrast bez wyblaknięcia (rozciąganie histogramu)
-    p_low, p_high = np.percentile(work_img_np, (5, 95))
-    if p_high > p_low + 10:
-        work_img_np = np.clip((work_img_np.astype(np.float32) - p_low) * 255.0 / (p_high - p_low), 0, 255).astype(np.uint8)
-
-    # Progowanie Sauvola wyłącznie w celu znalezienia masek i koordynatów
-    blur_img = cv.GaussianBlur(work_img_np, (3, 3), 0)
-    thresh_map = threshold_sauvola(blur_img, window_size=15, k=0.2)
-
-    # Tworzymy maskę binarną (atrament na biało, tło na czarno dla algorytmu konturów)
-    binary_mask = np.zeros_like(blur_img, dtype=np.uint8)
-    binary_mask[blur_img < thresh_map] = 255
-
-    cnts, _ = cv.findContours(binary_mask, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE)
-    if not cnts: return
-
-    small_chars = {'.', ',', '-', "'", '"', ':', ';', '_', '`'}
-    min_area = 6 if label_char in small_chars else 25
-    valid_cnts = [c for c in cnts if cv.contourArea(c) > min_area]
-    if not valid_cnts: return
-
-    center_x = work_img_np.shape[1] // 2
-
-    def get_c_info(c):
-        M = cv.moments(c)
-        if M["m00"] == 0: return 0, 0
-        return int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
-
-    # Szukamy konturu najbliżej środka
-    main_cnt = min(valid_cnts, key=lambda c: abs(get_c_info(c)[0] - center_x))
-    mx, my, mw, mh = cv.boundingRect(main_cnt)
-    mcx, mcy = get_c_info(main_cnt)
-
-    clean_mask = np.zeros_like(binary_mask)
-    cv.drawContours(clean_mask, [main_cnt], -1, (255,), -1)
-
-    # Szerszy i wyrozumialszy zakres akceptacji dla ogonków, kropek i rozerwanych konturów
-    collision_margin = max(mw // 1.2, 15)
-    for c in valid_cnts:
-        if c is main_cnt: continue
-
-        cx, cy = get_c_info(c)
-        # Otwarcie granic w osi Y pozwala złapać kropkę nad i, j, oraz długie dolne pętle
-        if abs(cx - mcx) <= collision_margin and (my - 20) < cy < (my + mh + 20):
-            cv.drawContours(clean_mask, [c], -1, (255,), -1)
-
-    # Bezpieczne wycinanie z użyciem np.pad
-    x, y, w, h = cv.boundingRect(clean_mask)
-    p = 6  # Większy margines oddechu dla kapsułek
-    max_y, max_x = work_img_np.shape
-    
-    y1, y2 = y - p, y + h + p
-    x1, x2 = x - p, x + w + p
-    
-    # Granice bezpieczne dla Numpy
-    crop_y1, crop_y2 = max(0, y1), min(max_y, y2)
-    crop_x1, crop_x2 = max(0, x1), min(max_x, x2)
-    
-    char_roi = work_img_np[crop_y1:crop_y2, crop_x1:crop_x2]
-
-    if char_roi.size == 0: return
-    
-    # Zabezpieczenie przed ucięciem litery (dodajemy białe piksele, jeśli wyszliśmy poza obraz)
-    pad_top = max(0, -y1)
-    pad_bottom = max(0, y2 - max_y)
-    pad_left = max(0, -x1)
-    pad_right = max(0, x2 - max_x)
-    
-    if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
-        char_roi = np.pad(char_roi, ((pad_top, pad_bottom), (pad_left, pad_right)), mode='constant', constant_values=255)
-
-    # Skalowanie na białe płótno
-    canvas_size = IMAGE_HEIGHT
-    canvas = np.full((canvas_size, canvas_size), 255, dtype=np.uint8)
-    
-    target_dim = 44 if label_char not in small_chars else 20
-
-    # Obliczanie skali na podstawie poszerzonego char_roi
-    scale = target_dim / max(char_roi.shape[0], char_roi.shape[1], 1)
-    nw, nh = max(1, int(char_roi.shape[1] * scale)), max(1, int(char_roi.shape[0] * scale))
-
-    interp = cv.INTER_CUBIC if scale > 1.0 else cv.INTER_AREA
-    resized = cv.resize(char_roi, (nw, nh), interpolation=interp)
-
-    y_off = (canvas_size - nh) // 2
-    x_off = (canvas_size - nw) // 2
-    canvas[y_off:y_off + nh, x_off:x_off + nw] = resized
-
-    # Zapis i manifest
-    target_dir = os.path.join(output_root, safe_label, category)
-    os.makedirs(target_dir, exist_ok=True)
-
-    unique_id = uuid.uuid4().hex[:8]
-    filename_base = f"{safe_label}_{unique_id}"
-
-    img_path = os.path.join(target_dir, filename_base + ".png")
-    npz_path = os.path.join(target_dir, filename_base + ".npz") 
-
-    cv.imwrite(img_path, canvas)
-
-    prob_array = full_probs_vec.detach().float().cpu().numpy() if torch.is_tensor(full_probs_vec) else np.array(full_probs_vec)
-    ctx_array = context_vec.detach().float().cpu().numpy() if torch.is_tensor(context_vec) else np.array(context_vec)
-
-    np.savez(npz_path,
-             context_vector=ctx_array.flatten(),
-             crnn_probs=prob_array.flatten(),
-             crnn_pred=crnn_pred,
-             gt=label_char
-             )
-
-    export_manifest.append({
-        "image": os.path.relpath(img_path, output_root),
-        "label": safe_label,
-        "category": category
-    })
-
-    class_counts[safe_label] = current_count + 1
-
-
 def _save_ctc_slice(img_stn, windowed_ctx, crnn_probs_vec, char_gt, category, pred_char, x_left, x_right, output_root, curriculum_agent, is_pure_mode=False):
-    """ Pomocnicza funkcja precyzyjnie wycinająca znak bazując na zadanych ramach i docinająca atrament.
-        Wzbogacona o integrację z agentem Curriculum Learning, który dynamicznie aplikuje poziom
-        zniekształceń (szum, deformacje elastyczne) w zależności od pewności warstwy CTC modelu bazowego,
-        przygotowując optymalny, kognitywnie zbalansowany zbiór treningowy dla modułu CapsNet. """
+    """Wycina znak z obrazu STN, wzmacnia kontrast i zapisuje parę .png + .npz dla CapsNet."""
     h, w = img_stn.shape
-    start_x = max(0, int(x_left))
-    end_x = min(w, int(x_right))
-
-    # Ochrona przed zbyt małym oknem
+    start_x, end_x = max(0, int(x_left)), min(w, int(x_right))
     if end_x - start_x < 5:
         return False
 
-    roi = img_stn[:, start_x:end_x]
+    def _to_np(x):
+        if x is None:
+            return None
+        if torch.is_tensor(x):
+            x = x.detach()
+            if x.dtype == torch.bfloat16:
+                x = x.float()
+            x = x.cpu().numpy()
+        else:
+            x = np.asarray(x)
+        return x if (x.size > 0 and x.dtype.kind in "fiu") else None
 
-    # Lekki blur uodparnia na mikroszum wokół liter
-    blur_roi = cv.GaussianBlur(roi, (3, 3), 0)
-    _, roi_thresh = cv.threshold(blur_roi, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU)
+    ctx_np, probs_np = _to_np(windowed_ctx), _to_np(crnn_probs_vec)
+    if ctx_np is None or probs_np is None:
+        return False
 
-    # Poszukiwanie obrysu atramentu, żeby obciąć puste tło, z którym tu weszliśmy
-    coords = cv.findNonZero(roi_thresh)
+    roi = img_stn[:, start_x:end_x].copy()
+    roi_w = roi.shape[1]
+    _, thresh = cv.threshold(cv.GaussianBlur(roi, (3, 3), 0), 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU)
 
+    clean = thresh.copy()
+    num_labels, labels, stats, centroids = cv.connectedComponentsWithStats(thresh, connectivity=8)
+    for lbl in range(1, num_labels):
+        left, cw = stats[lbl, cv.CC_STAT_LEFT], stats[lbl, cv.CC_STAT_WIDTH]
+        cx = centroids[lbl][0]
+        if (left == 0 or left + cw >= roi_w) and cw <= max(2, int(roi_w * 0.20)) and (cx < roi_w * 0.15 or cx > roi_w * 0.85):
+            clean[labels == lbl] = 0
+
+    if cv.countNonZero(clean) <= 3:
+        clean = thresh
+    else:
+        roi[(thresh > 0) & (clean == 0)] = 255
+
+    coords = cv.findNonZero(clean)
     if coords is not None and len(coords) > 3:
         bx, by, bw, bh = cv.boundingRect(coords)
         if bw > 2 and bh > 2:
-            pad = 4  # 4 piksele zapasu z każdej strony (ochrona przed ściętymi krawędziami)
-            start_x = max(0, start_x + bx - pad)
-            end_x = min(w, start_x + bw + 2 * pad)
-            roi = img_stn[:, start_x:end_x]
+            roi = roi[max(0, by - 3):min(h, by + bh + 3), max(0, bx - 3):min(roi_w, bx + bw + 3)]
 
-    if roi.shape[1] < 2 or roi.shape[0] < 2:
+    if roi.shape[0] < 2 or roi.shape[1] < 2:
         return False
 
-    # Inicjalizujemy białe płótno pod CapsNet
-    canvas = np.full((64, 64), 255, dtype=np.uint8)
     rh, rw = roi.shape
-
     scale = 48.0 / max(rh, rw, 1)
-
-    # Zabezpieczenie przed rozciągnięciem na cały ekran drobinek typu '.' czy 'i'
-    if char_gt in {'.', ',', "'", '-', ':', ';', 'i', 'l', 'I', '1'}:
+    if char_gt in {'.', ',', "'", '-', ':', ';', '"'}:
         scale = min(scale, 1.5)
-
     nrw, nrh = max(1, int(rw * scale)), max(1, int(rh * scale))
 
     try:
-        # Przeliczamy rozmiar wycinka
-        resized_roi = cv.resize(roi, (nrw, nrh), interpolation=cv.INTER_AREA if scale < 1.0 else cv.INTER_CUBIC)
+        interp = cv.INTER_AREA if scale < 1.0 else cv.INTER_LINEAR
+        resized = cv.resize(roi, (nrw, nrh), interpolation=interp)[:64, :64]
+        nrh, nrw = resized.shape
 
-        # Zabezpieczenie przed wyjściem poza 64x64
-        nrw, nrh = min(nrw, 64), min(nrh, 64)
-        resized_roi = resized_roi[:nrh, :nrw]
+        ink = 255.0 - resized.astype(np.float32)
+        ink[ink < 12.0] = 0.0
+        active = ink[ink > 0.0]
+        if active.size > 0:
+            p85 = float(np.percentile(active, 85))
+            if p85 > 10.0:
+                ink = np.power(np.clip(ink / p85, 0.0, 1.0), 0.72) * 245.0
+            if scale < 0.85 or (active.size / max(1, nrw * nrh)) < 0.14:
+                ink = np.maximum(ink, cv.dilate(ink, np.ones((2, 2), np.uint8), iterations=1) * 0.65)
 
-        y_off = (64 - nrh) // 2
-        x_off = (64 - nrw) // 2
-        canvas[y_off:y_off+nrh, x_off:x_off+nrw] = resized_roi
-    except cv.error as e:
-        tqdm.write(f"[{now()}] Błąd OpenCV przy resize: {e}. Pomijam ten wycinek.")
-        return False
-    except ValueError as ve:
-        tqdm.write(f"[{now()}] ValueError przy resize: {ve}. Pomijam ten wycinek.")
-        return False
+        canvas = np.full((64, 64), 255, dtype=np.uint8)
+        y0, x0 = (64 - nrh) // 2, (64 - nrw) // 2
+        canvas[y0:y0 + nrh, x0:x0 + nrw] = np.clip(255.0 - ink, 0.0, 255.0).astype(np.uint8)
     except Exception as e:
-        tqdm.write(f"[{now()}] Nieznany błąd przy resize: {e}. Pomijam ten wycinek.")
+        tqdm.write(f"[{now()}] Błąd resize: {e}. Pomijam ten wycinek.")
         return False
 
-    """ Curriculum Learning: ocena pewności predykcji CRNN i zapisanie tylko tych, które są wystarczająco pewne,
-        najpierw sprawdzamy, czy tensor nie jest pusty, a potem oceniamy pewność modelu CRNN. """
-    if crnn_probs_vec is None:
-        return False
-    is_empty = crnn_probs_vec.numel() == 0 if torch.is_tensor(crnn_probs_vec) else np.size(crnn_probs_vec) == 0
-    if is_empty:
-        return False
-
-    crnn_conf = float(crnn_probs_vec.max().item() if torch.is_tensor(crnn_probs_vec) else np.max(crnn_probs_vec))
     if curriculum_agent is not None:
-        canvas = curriculum_agent.apply(canvas, crnn_conf)
+        canvas = curriculum_agent.apply(canvas, float(np.max(probs_np)))
         if canvas is None:
             return False
 
-    # Używamy globalnej funkcji get_safe_char_name, żeby uniknąć problemów z nazwami folderów w Windows
-    char_folder_name = get_safe_char_name(char_gt)
-
-    target_dir = os.path.join(output_root, char_folder_name, category)
+    target_dir = os.path.join(output_root, get_safe_char_name(char_gt), category)
     os.makedirs(target_dir, exist_ok=True)
 
-    existing_count = len(os.listdir(target_dir))
-    if existing_count > 300 and not is_pure_mode:
+    with os.scandir(target_dir) as it:
+        entries = [e.name for e in it if e.is_file() and e.name.lower().endswith((".png", ".npz"))]
+
+    if not is_pure_mode and sum(f.lower().endswith(".png") for f in entries) >= 300:
         return False
 
-    # Zabezpieczamy również nazwę predykcji pliku przed nadpisaniem Windowsowym
-    file_id = f"{existing_count:04d}_pred_{get_safe_char_name(pred_char)}"
-    img_save_path = os.path.join(target_dir, f"{file_id}.png")
-    npz_save_path = os.path.join(target_dir, f"{file_id}.npz")
+    prefixes = (f.split("_", 1)[0] for f in entries)
+    next_idx = max((int(p) for p in prefixes if p.isascii() and p.isdigit()), default=-1) + 1
+    base = os.path.join(target_dir, f"{next_idx:04d}_pred_{get_safe_char_name(pred_char)}")
+    img_path, npz_path = f"{base}.png", f"{base}.npz"
 
-    cv.imwrite(img_save_path, canvas)
-
-    np.savez(
-        npz_save_path,
-        context_vector=windowed_ctx.detach().cpu().numpy() if torch.is_tensor(windowed_ctx) else windowed_ctx,
-        crnn_probs=crnn_probs_vec.detach().cpu().numpy() if torch.is_tensor(crnn_probs_vec) else crnn_probs_vec
-    )
-
+    if not cv.imwrite(img_path, canvas):
+        tqdm.write(f"[{now()}] Błąd zapisu obrazu: {img_path}.")
+        return False
+    try:
+        np.savez(npz_path, context_vec=ctx_np, crnn_probs=probs_np)
+    except Exception as e:
+        if os.path.exists(img_path):
+            try:
+                os.remove(img_path)
+            except OSError:
+                pass
+        tqdm.write(f"[{now()}] Błąd zapisu NPZ: {npz_path} ({e}).")
+        return False
     return True
-
-
-class CRAFTWordSegmenter:
-    def __init__(self, device='cuda'):
-        # Inicjalizacja modelu CRAFT (pobiera wagi i ustawia urządzenie)
-        self.craft = Craft(output_dir=None, crop_type="box", cuda=(device=='cuda'))
-
-    def extract_words(self, full_page_image):
-        """ Przyjmuje surowy obraz całej strony/linii i zwraca listę precyzyjnie wyciętych słów gotowych dla ResNetCRNN. """
-        # CRAFT detekcja tekstów
-        prediction_result = self.craft.detect_text(full_page_image)
-        
-        word_crops = []
-        for box in prediction_result['boxes']:
-            pts = box.astype(int)
-            x_min = max(0, min(pts[:, 0]))
-            x_max = min(full_page_image.shape[1], max(pts[:, 0]))
-            y_min = max(0, min(pts[:, 1]))
-            y_max = min(full_page_image.shape[0], max(pts[:, 1]))
-            
-            crop = full_page_image[y_min:y_max, x_min:x_max]
-            if crop.size > 0:
-                word_crops.append({
-                    'box': (x_min, y_min, x_max - x_min, y_max - y_min),
-                    'crop': crop
-                })
-        return word_crops
-
-
-def export_error_crops_for_capsnet(model, loader, device, encoder, output_root, opt_margin=0.15, opt_conf=0.75, opt_t=1.5):
-    """ Eksport wycinków dla CapsNet oparty o dynamiczne koordynaty osi czasu CTC.
-        Wykorzystuje inteligentne cięcie VPP, weryfikację szerokości i dynamiczny 
-        zbiór pomyłek (JSON) bazujący na drugim wyborze modelu. """
-    try:
-        HAS_MLFLOW = True
-        if mlflow.active_run():
-            mlflow.end_run()
-        mlflow.set_tracking_uri("http://127.0.0.1:5000")
-        mlflow.set_experiment("CapsNet_Deep_Fusion_Data")
-    except (MlflowException, ConnectionError, TimeoutError, OSError, ValueError, RuntimeError) as e:
-        HAS_MLFLOW = False
-        tqdm.write(f"Serwer MLflow niedostępny ({type(e).__name__}: {e}). Logowanie zdalne dla eksportu wyłączone.")
-
-    if os.path.exists(output_root):
-        try:
-            shutil.rmtree(output_root)
-        except PermissionError as e:
-            tqdm.write(f"Brak uprawnień do usunięcia {output_root} (PermissionError): {e}. Kontynuuję.")
-        except OSError as e:
-            tqdm.write(f"Nie można usunąć {output_root} (kod {e.errno}, {type(e).__name__}: {e}). Kontynuuję.")
-    
-    try:
-        os.makedirs(output_root, exist_ok=True)
-    except PermissionError as e:
-        tqdm.write(f"Brak uprawnień do zapisu w {output_root} (PermissionError): {e}")
-        return
-    except OSError as e:
-        tqdm.write(f"Błąd systemu plików przy tworzeniu {output_root} ({type(e).__name__}: {e})")
-        return
-    except (ValueError, TypeError) as e:
-        tqdm.write(f"Nieprawidłowa ścieżka katalogu wyjściowego {output_root} ({type(e).__name__}: {e})")
-        return
-
-    export_stats = {"hard_case": 0, "squeezed": 0, "tricky": 0, "pure": 0}
-
-    model.eval()
-
-    # Dynamiczna konfiguracja najczęstszych pomyłek
-    config_path = "confusion_config.json"
-    if not os.path.exists(config_path):
-        default_config = {
-            "confused_pairs": [
-                ["a", "o"], ["e", "c"], ["l", "I"], ["n", "m"], ["u", "v"], 
-                ["i", "l"], ["r", "z"], ["y", "g"], ["t", "l"], ["h", "b"],
-                ["c", "o"], ["c", "a"]
-            ],
-            "diacritic_pairs": [
-                ["a", "ą"], ["c", "ć"], ["e", "ę"], ["l", "ł"], 
-                ["n", "ń"], ["o", "ó"], ["s", "ś"], ["z", "ź", "ż"]
-            ],
-            "small_symbols": [".", ",", "'", "`", "-", ":", ";", "\""]
-        }
-        with open(config_path, 'w', encoding='utf-8') as f:
-            json.dump(default_config, f, indent=4, ensure_ascii=False)
-        tqdm.write(f"Utworzono domyślny plik konfiguracyjny par: {config_path}")
-
-    with open(config_path, 'r', encoding='utf-8') as f:
-        conf = json.load(f)
-        
-    CONFUSED_PAIRS = [set(p) for p in conf.get("confused_pairs", [])]
-    DIACRITIC_PAIRS = [set(p) for p in conf.get("diacritic_pairs", [])]
-    SMALL_SYMBOLS = set(conf.get("small_symbols", []))
-    
-    # Inteligentna mapa dla analizy logitów
-    CONFUSION_MAP = {}
-    for pair in CONFUSED_PAIRS + DIACRITIC_PAIRS:
-        for c in pair:
-            CONFUSION_MAP.setdefault(c, set()).update(pair - {c})
-
-    global UPPER_RATE, PURE_RATE
-    if 'UPPER_RATE' not in globals(): UPPER_RATE = 0.4
-    if 'PURE_RATE' not in globals(): PURE_RATE = 0.05
-
-    run_context = mlflow.start_run(run_name="Error_Crops_Extraction_Dynamic") if HAS_MLFLOW else contextlib.nullcontext()
-
-    # Inicjalizacja agentów od segmentacji i curriculum learning
-    seg_agent = CognitiveSegmentationAgent(whitespace_threshold=15)
-    curriculum_agent = CurriculumDataAgent()
-
-    with run_context:
-        if HAS_MLFLOW:
-            mlflow.log_params({"opt_margin": opt_margin, "opt_conf": opt_conf, "opt_t": opt_t})
-
-        with torch.no_grad():
-            pbar = tqdm(loader, desc="Eksport Deep Fusion", ncols=100, position=0, leave=True)
-            for batch in pbar:
-                if batch is None: continue
-                images, text_labels, *rest = batch
-                images = images.to(device)
-
-                lp1_raw, b_ctx = model(images, return_context=True)
-                lp3_raw = model(torch.roll(images, shifts=2, dims=3))
-
-                lp1 = lp1_raw / opt_t
-                lp3 = lp3_raw / opt_t
-
-                p1, idx1, m1, c1 = get_preds(lp1)
-                _, idx3, _, _ = get_preds(lp3)
-
-                for b in range(images.size(0)):
-                    if not torch.isfinite(lp1[b]).all(): continue
-                    
-                    img_raw = images[b].cpu().numpy().squeeze()
-                    
-                    IAM_MEAN, IAM_STD = 0.8491, 0.2259
-                    img_unnorm = np.clip((img_raw * IAM_STD) + IAM_MEAN, 0, 1.0)
-                    img_stn = (img_unnorm * 255).astype(np.uint8)
-                    
-                    true_bg_color = int(np.median(img_stn[:, 0]))
-                    if np.std(img_stn[:, -1]) < 5: 
-                        pad_color = int(np.median(img_stn[:, -1]))
-                        pad_start = img_stn.shape[1]
-                        for c in range(img_stn.shape[1]-1, -1, -1):
-                            if np.std(img_stn[:, c]) < 5 and abs(int(np.median(img_stn[:, c])) - pad_color) < 5:
-                                pad_start = c
-                            else:
-                                break
-                        if pad_start < img_stn.shape[1]:
-                            img_stn[:, pad_start:] = true_bg_color
-
-                    if np.median(img_stn) < 127:
-                        img_stn = 255 - img_stn
-
-                    T_max = b_ctx.size(1)
-                    dynamic_stride = img_stn.shape[1] / float(T_max)
-                    gt_text = text_labels[b]
-
-                    peaks = []
-                    last_idx = -1
-                    current_segment = []
-                    
-                    for t, idx in enumerate(idx1[b]):
-                        idx_val = idx.item() if torch.is_tensor(idx) else idx
-                        if idx_val != 0:
-                            if idx_val != last_idx and last_idx != 0:
-                                if current_segment:
-                                    peaks.append(max(current_segment, key=lambda x: x['conf']))
-                                    current_segment = []
-                            
-                            char = encoder.num_to_char.get(idx_val, '')
-                            if char:
-                                current_segment.append({
-                                    'char': char, 't': t, 'conf': float(c1[b][t]), 
-                                    'margin': float(m1[b][t]), 'idx': idx_val
-                                })
-                        else:
-                            if current_segment:
-                                peaks.append(max(current_segment, key=lambda x: x['conf']))
-                                current_segment = []
-                        last_idx = idx_val
-
-                    if current_segment:
-                        peaks.append(max(current_segment, key=lambda x: x['conf']))
-
-                    if len(peaks) > len(gt_text) * 1.5 or len(peaks) < len(gt_text) * 0.5:
-                        continue
-
-                    pred_text_str = "".join([p['char'] for p in peaks])
-                    
-                    # Filtr błędów przy pomocy edit distance
-                    edit_dist = edit_distance(pred_text_str, gt_text)
-                    max_len = max(len(pred_text_str), len(gt_text))
-                    
-                    # Odrzucamy wycinki całkowicie zniszczonych słów
-                    if edit_dist > 4 or (max_len > 0 and (edit_dist / max_len) > 0.45):
-                        continue
-
-                    matcher = difflib.SequenceMatcher(None, pred_text_str, gt_text)
-
-                    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-                        # Ścisły filtr 1:1 dla poprawnych błędów, zapobiega wrzucaniu zbitek do folderów
-                        if tag == 'equal':
-                            pairs_to_process = list(zip(range(i1, i2), range(j1, j2)))
-                        elif tag == 'replace' and (i2 - i1) == 1 and (j2 - j1) == 1:
-                            pairs_to_process = [(i1, j1)]
-                        else:
-                            continue  
-
-                        # Inicjalizacja Agenta Kognitywnego
-                        search_win = int(dynamic_stride * 1.5)
-                        
-                        for idx_p, idx_g in pairs_to_process:
-                            p_info = peaks[idx_p]
-                            t_curr = p_info['t']
-                            char_gt = gt_text[idx_g]
-                            pred_char = p_info['char']
-
-                            t_prev = peaks[idx_p - 1]['t'] if idx_p > 0 else -1
-                            t_next = peaks[idx_p + 1]['t'] if idx_p < len(peaks) - 1 else -1
-                            
-                            # Wyznaczanie lewej granicy (połowa odległości od poprzedniej litery)
-                            if t_prev != -1:
-                                t_left = (t_prev + t_curr) / 2.0
-                                x1 = int(t_left * dynamic_stride)
-                            else:
-                                x1 = 0
-                                
-                            # Wyznaczanie prawej granicy z użyciem Agenta, który decyduje, gdzie najlepiej przeciąć atrament
-                            search_win = int(dynamic_stride * 1.5)
-
-                            # Wyznaczanie lewej granicy
-                            if t_prev != -1:
-                                raw_x1 = ((t_prev + t_curr) / 2.0) * dynamic_stride
-                                x1 = seg_agent.intelligent_cut(img_stn, raw_x1, search_win)
-                            else:
-                                x1 = 0
-                                
-                            # Wyznaczanie prawej granicy
-                            if t_next != -1:
-                                raw_x2 = ((t_curr + t_next) / 2.0) * dynamic_stride
-                                x2 = seg_agent.intelligent_cut(img_stn, raw_x2, search_win)
-                            else:
-                                x2 = img_stn.shape[1] # Aż do samego końca atramentu
-
-                            # Zabezpieczenie przed nałożeniem się cięć (gdyby np. litera była ekstremalnie wąska)
-                            x2 = max(x1 + 3, x2)
-
-                            # Agent dokonał już precyzyjnego cięcia na ligaturach, więc używamy tylko marginesu 2 pikseli, żeby nie ucinać atramentu
-                            x_left = max(0, x1 - 2)
-                            x_right = min(img_stn.shape[1], x2 + 2)
-
-                            c_start = max(0, t_curr - 1)
-                            c_end = min(T_max, t_curr + 2)
-                            windowed_ctx = torch.mean(b_ctx[b, c_start:c_end, :], dim=0)
-
-                            pred_shift = encoder.num_to_char.get(idx3[b][t_curr], '')
-
-                            is_wrong = pred_char != char_gt
-                            is_unstable = (pred_shift != char_gt)
-                            prob_val = float(p1[b][t_curr].max())
-                            crnn_probs_vec = p1[b][t_curr]
-
-                            # Poprawiamy wszystkie literówki, nie ograniczamy się do liter, bierzemy pod uwagę też wielkość
-                            is_gt_typo = False
-                            if is_wrong and prob_val > 0.80:
-                                g_low, p_low = char_gt.lower(), pred_char.lower()
-                                for pair in DIACRITIC_PAIRS:
-                                    if g_low in pair and p_low in pair and g_low != p_low:
-                                        is_gt_typo = True
-                                        break
-                            
-                            if is_gt_typo: continue 
-
-                            is_squeezed = ((t_curr - (t_prev if t_prev != -1 else 0)) <= 2) and (idx_p > 0)
-                            
-                            # Filtr tricky
-                            is_tricky_hit = False
-                            if char_gt in CONFUSION_MAP:
-                                probs_np = crnn_probs_vec.detach().cpu().numpy() if torch.is_tensor(crnn_probs_vec) else np.array(crnn_probs_vec)
-                                top2_idx = np.argsort(probs_np)[-2:][::-1]
-                                
-                                # Sprawdzamy czy sieć wahała się pomiędzy wrogami z JSON-a
-                                if len(top2_idx) > 1:
-                                    second_best_char = encoder.num_to_char.get(top2_idx[1], '')
-                                    if second_best_char in CONFUSION_MAP[char_gt]:
-                                        is_tricky_hit = True
-                                        
-                                if not is_tricky_hit and (random.random() < 0.10):
-                                    is_tricky_hit = True
-
-                            if is_wrong or is_unstable:
-                                # Model się pomylił, błąd trafia do hard_case z zachowaniem informacji, czym to zastąpił
-                                if _save_ctc_slice(img_stn, windowed_ctx, crnn_probs_vec, char_gt, "hard_case", pred_char, x_left, x_right, output_root, curriculum_agent):
-                                    export_stats['hard_case'] += 1
-                                    
-                            elif is_squeezed:
-                                # Zbyt ciasny segment / zbitka
-                                if _save_ctc_slice(img_stn, windowed_ctx, crnn_probs_vec, char_gt, "squeezed", pred_char, x_left, x_right, output_root, curriculum_agent):
-                                    export_stats['squeezed'] += 1
-                                    
-                            elif is_tricky_hit:
-                                # Model wahał się pomiędzy trudnymi parami z JSON-a (np. 'a' vs 'o')
-                                if _save_ctc_slice(img_stn, windowed_ctx, crnn_probs_vec, char_gt, "tricky", pred_char, x_left, x_right, output_root, curriculum_agent):
-                                    export_stats['tricky'] += 1
-                                    
-                            elif not is_wrong and (random.random() < (UPPER_RATE if char_gt.isupper() else PURE_RATE)):
-                                # PURE: CRNN odpowiedział poprawnie, też zachowujemy dla CapsNet, żeby miał świadomość, że CRNN może mieć racje
-                                if _save_ctc_slice(img_stn, windowed_ctx, crnn_probs_vec, char_gt, "pure", pred_char, x_left, x_right, output_root, curriculum_agent, is_pure_mode=True):
-                                    export_stats['pure'] += 1
-
-        if HAS_MLFLOW:
-            mlflow.log_metrics(export_stats)
-            tqdm.write(f"Eksport zakończony. MLflow zarejestrował statystyki: {export_stats}")
-        else:
-            tqdm.write(f"Eksport zakończony. Zebrane statystyki: {export_stats}")
-
-
-def analyze_dataset_with_pyspark(output_root):
-    """ Wykorzystuje PySpark do agregacji lokalnie zapisanej bazy danych. """
-    try:
-        from pyspark.sql import SparkSession
-        from pyspark.sql.functions import split, element_at, col, count
-    except ImportError:
-        print("Brak biblioteki. Zainstaluj poleceniem: pip install pyspark")
-        return
-
-    # Inicjalizacja klastra lokalnego
-    spark = SparkSession.builder \
-        .appName("CapsNet_Dataset_Analysis") \
-        .master("local[*]") \
-        .getOrCreate()
-
-    # Wczytanie plików jako rozproszony DataFrame
-    df = spark.read.format("binaryFile").load(f"{output_root}/*/*/*.png")
-
-    # Rozbicie ścieżki (np. root/a/hard_case/a_123.png) dla klasyfikacji logicznej
-    df_parsed = df.withColumn("path_parts", split(col("path"), "/")) \
-                  .withColumn("category", element_at(col("path_parts"), -2)) \
-                  .withColumn("label", element_at(col("path_parts"), -3))
-
-    # Właściwe przetworzenie Map-Reduce dla obliczenia statystyk klasowych
-    class_stats = df_parsed.groupBy("label", "category") \
-                           .agg(count("*").alias("sample_count")) \
-                           .orderBy("label", "category")
-
-    print("Rozkład wyeksportowanych wycinków (PySpark)")
-    class_stats.show(truncate=False)
-
-    total_samples = df_parsed.count()
-    print(f"\nŁączna liczba wygenerowanych próbek do uczenia CapsNet: {total_samples}")
-    
-    spark.stop()
-
-
-class PolishCharStitcher:
-    """ Tworzy autentycznie wyglądające polskie słowa. Przyjmuje gotową mapę znaków. """
-    def __init__(self, char_map):
-        self.char_map = char_map
-
-    def generate_word_image(self, text: str, target_height=64):
-        word_imgs = []
-        for char in text:
-            if char in [" ", "_"]:
-                space_w = random.randint(20, 40) 
-                word_imgs.append(np.zeros((target_height, space_w), dtype=np.uint8))
-                continue
-
-            samples = self.char_map.get(char)
-            if not samples:
-                word_imgs.append(np.zeros((target_height, 10), dtype=np.uint8))
-                continue
-
-            char_img = random.choice(samples)
-            h, w = char_img.shape
-            M = cv.getRotationMatrix2D((w / 2, h / 2), random.uniform(-4, 4), random.uniform(0.95, 1.05))
-            char_img = cv.warpAffine(char_img, M, (w, h), borderValue=0)
-            word_imgs.append(char_img)
-
-        if not word_imgs: return np.zeros((target_height, target_height), dtype=np.uint8)
-
-        combined_width = sum([img.shape[1] for img in word_imgs]) + 40
-        final_img = np.zeros((target_height, combined_width), dtype=np.uint8)
-
-        current_x = 15
-        prev_img_data = None 
-        
-        # Litery, które w kursywie kończą się "na górze" i łączą górą
-        high_exits = {'o', 'b', 'v', 'w', 'r', 'ó', 'a', 'e'}
-
-        for char, img in zip(text, word_imgs):
-            h, w = img.shape
-            if h != target_height:
-                w = int(w * (target_height / h))
-                img = cv.resize(img, (w, target_height))
-                h = target_height
-
-            y_offset = random.randint(-2, 2)
-            y_pos = max(0, min(target_height - h, (target_height - h) // 2 + y_offset))
-
-            is_space = char in [' ', '_'] or not np.any(img)
-
-            # Łączenie ligaturą
-            if prev_img_data and not is_space:
-                prev_img, p_x, p_y, prev_char = prev_img_data
-                
-                # Szukamy punktu wyjścia z poprzedniej litery
-                py_c, px_c = np.where(prev_img > 50)
-                if len(px_c) > 0:
-                    min_y, max_y = np.min(py_c), np.max(py_c)
-                    mid_y = min_y + (max_y - min_y) // 2
-                    
-                    if prev_char in high_exits:
-                        valid_p = np.where(py_c < mid_y)[0]
-                        if len(valid_p) == 0: valid_p = np.arange(len(px_c))
-                    else:
-                        valid_p = np.where(py_c >= mid_y)[0]
-                        if len(valid_p) == 0: valid_p = np.arange(len(px_c))
-                        
-                    best_p = valid_p[np.argmax(px_c[valid_p])]
-                    p0 = (p_x + px_c[best_p], p_y + py_c[best_p])
-                else:
-                    p0 = (p_x + prev_img.shape[1], p_y + prev_img.shape[0])
-
-                # Szukamy punktu wejścia do obecnej litery
-                cy_c, cx_c = np.where(img > 50)
-                if len(cx_c) > 0:
-                    min_y, max_y = np.min(cy_c), np.max(cy_c)
-                    mid_y = min_y + (max_y - min_y) // 2
-                    
-                    if prev_char in high_exits:
-                        valid_c = np.where(cy_c < mid_y)[0]
-                        if len(valid_c) == 0: valid_c = np.arange(len(cx_c))
-                    else:
-                        valid_c = np.where(cy_c >= mid_y)[0]
-                        if len(valid_c) == 0: valid_c = np.arange(len(cx_c))
-                        
-                    best_c = valid_c[np.argmin(cx_c[valid_c])]
-                    p2 = (current_x + cx_c[best_c], y_pos + cy_c[best_c])
-                else:
-                    p2 = (current_x, y_pos + h)
-
-                # Rysujemy krzywą
-                if p0[0] < p2[0]:
-                    curve_depth = random.randint(6, 12) 
-                    p1 = ((p0[0] + p2[0]) // 2, max(p0[1], p2[1]) + curve_depth)
-                    
-                    pts = []
-                    for t in np.linspace(0, 1, num=15):
-                        px = int((1-t)**2 * p0[0] + 2*(1-t)*t * p1[0] + t**2 * p2[0])
-                        py = int((1-t)**2 * p0[1] + 2*(1-t)*t * p1[1] + t**2 * p2[1])
-                        pts.append([px, py])
-                        
-                    pts = np.array(pts, np.int32).reshape((-1, 1, 2))
-                    ink_intensity = random.randint(200, 255)
-                    
-                    # Dynamiczna grubość
-                    thickness = max(1, min(3, int(w / 25)))
-                    cv.polylines(final_img, [pts], isClosed=False, color=ink_intensity, thickness=thickness, lineType=cv.LINE_AA)
-
-            # Wklejamy obecną literę na płótno
-            region = final_img[y_pos:y_pos + h, current_x:current_x + w]
-            final_img[y_pos:y_pos + h, current_x:current_x + w] = np.maximum(region, img)
-
-            # Kerning i zapisanie stanu
-            if not is_space:
-                overlap = int(w * random.uniform(0.15, 0.30)) 
-                prev_img_data = (img, current_x, y_pos, char)
-            else:
-                overlap = 0 
-                prev_img_data = None
-                
-            current_x += (w - overlap)
-            
-        final_img = final_img[:, :current_x + 15]
-        
-        noise = np.random.randint(0, 11, final_img.shape, dtype=np.uint8)
-        final_img = cv.add(final_img, noise)
-        
-        return final_img
-
-    @staticmethod
-    def _apply_elastic_distortion(image, alpha=35, sigma=5, random_state=None):
-        if random_state is None:
-            random_state = np.random.RandomState(None)
-        shape = image.shape
-        dx = gaussian_filter((random_state.rand(*shape[:2]) * 2 - 1), sigma, mode="constant", cval=0) * alpha
-        dy = gaussian_filter((random_state.rand(*shape[:2]) * 2 - 1), sigma, mode="constant", cval=0) * alpha
-        x, y = np.meshgrid(np.arange(shape[0]), np.arange(shape[1]), indexing='ij')
-        indices = np.reshape(x + dx, (-1, 1)), np.reshape(y + dy, (-1, 1))
-        return map_coordinates(image, indices, order=1).reshape(shape)
-
-
-class PolishSyntheticDataset(Dataset):
-    """ Generuje w locie pojedyncze polskie słowa. """
-    def __init__(self, char_map, word_list, transform=None, num_samples=5000):
-        self.word_list = [w for w in word_list if len(w) > 0]
-        self.transform = transform
-        self.num_samples = num_samples
-        self.stitcher = PolishCharStitcher(char_map) # Przekazujemy gotową mapę znaków do stitchera
-
-    def __len__(self):
-        return self.num_samples
-
-    def __getitem__(self, idx):
-        word = self.word_list[idx % len(self.word_list)]
-        
-        # Generujemy obraz słowa (format analogiczny do IAM)
-        img = self.stitcher.generate_word_image(word)
-        
-        # Bezpiecznik
-        if img is None or img.ndim < 2 or img.size == 0:
-            img = np.zeros((64, 64), dtype=np.uint8)
-            word = "error"
-        
-        # Skalowanie zachowujące proporcje
-        h, w = img.shape[:2]
-        if h != 64:
-            scale = 64 / max(1, h)
-            new_w = max(16, int(w * scale))
-            img = cv.resize(img, (new_w, 64), interpolation=cv.INTER_AREA)
-
-        # Wymuszenie 3. wymiaru (H, W, 1), aby ToTensorV2() zwrócił tensor 3D dla collate_fn_dynamic
-        if img.ndim == 2:
-            img = np.expand_dims(img, axis=-1)
-
-        # Transformacje
-        if self.transform:
-            transformed = self.transform(image=img)
-            img = transformed['image']
-
-        return img, word
-    
-    def get_text(self, idx):
-        """ Zwraca tekst dla danego indeksu na potrzeby samplera balansującego. """
-        if not self.word_list:
-            return ""
-        return self.word_list[idx % len(self.word_list)]
-
-
-def load_sjp_dictionary(file_path, alphabet_set, num_desired=30000):
-    """ Funkcja ładująca polskie słowa, wzbogacona o filtry semantyczne odrzucające śmieci. """
-    polish_diacritics = set("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ")
-    vowels = set("aąeęioóuyAĄEĘIOÓUY")
-    
-    # Rozdzielone filtry zbitków literowych
-    vowel_cluster_pattern = re.compile(r'[aąeęioóuyAĄEĘIOÓUY]{3,}')      # 3 lub więcej samogłosek (np. "aaa")
-    consonant_cluster_pattern = re.compile(r'[^aąeęioóuyAĄEĘIOÓUY]{5,}')  # 5 lub więcej spółgłosek (np. "qwrtp")
-    
-    with_diacritics = []
-    standard = []
-
-    tqdm.write(f"[{now()}] Budowanie bazy słów z {file_path}")
-
-    # Dodane kodowania: utf-8-sig (zabezpieczenie przed znacznikami BOM) oraz utf-16
-    encodings = ['utf-8-sig', 'utf-8', 'utf-16', 'cp1250', 'iso-8859-2']
-    file_content = None
-
-    for enc in encodings:
-        try:
-            with open(file_path, 'r', encoding=enc) as f:
-                file_content = f.read()
-                if len(file_content.strip()) > 0:
-                    tqdm.write(f"[{now()}] Pomyślnie wczytano słownik używając kodowania: {enc}")
-                    break
-        except (UnicodeDecodeError, UnicodeError, FileNotFoundError):
-            continue
-
-    if not file_content or len(file_content.strip()) == 0:
-        tqdm.write(f"[{now()}] Nie udało się wczytać pliku lub plik jest pusty.")
-        return ["zażółć", "gęślą", "jaźń", "kość", "awaryjny", "start"]
-
-    # Wyszukuje wszystkie ciągi składające się wyłącznie z polskich i łacińskich liter
-    words = re.findall(r'\b[a-zA-ZąćęłńóśźżĄĆĘŁŃÓŚŹŻ]+\b', file_content)
-
-    for word in words:
-        # Sprawdzamy długość oraz zgodność z alfabetem
-        if 3 < len(word) < 14 and all(c in alphabet_set for c in word):
-            
-            # Musi zawierać przynajmniej jedną samogłoskę
-            if not any(char in vowels for char in word):
-                continue
-
-            # Odrzucamy zbitki 3+ samogłosek
-            if vowel_cluster_pattern.search(word):
-                continue
-            
-            # Odrzucamy zbitki 5+ spółgłosek
-            if consonant_cluster_pattern.search(word):
-                continue
-                
-            # Kategoryzacja do balansowania zbioru
-            if any(char in polish_diacritics for char in word):
-                with_diacritics.append(word)
-            else:
-                standard.append(word)
-
-    # Usuwamy ewentualne duplikaty
-    with_diacritics = list(set(with_diacritics))
-    standard = list(set(standard))
-
-    if len(with_diacritics) == 0 and len(standard) == 0:
-        tqdm.write(f"[{now()}] Plik nie zawiera poprawnych słów. Używam bazy awaryjnej.")
-        return ["zażółć", "gęślą", "jaźń", "kość"]
-
-    # Tasowanie wymieszanych list
-    random.shuffle(with_diacritics)
-    random.shuffle(standard)
-
-    # Balansowanie zbioru (ok. 50% słów z diakrytykami, reszta bez)
-    count_diac = int(num_desired * 0.5)
-    actual_diac = min(len(with_diacritics), count_diac)
-    count_std = num_desired - actual_diac
-
-    final_list = with_diacritics[:actual_diac] + standard[:count_std]
-    random.shuffle(final_list)
-
-    tqdm.write(f"[{now()}] Wybrano {len(final_list)} słów (Diakrytyki: {actual_diac}, Bez: {len(final_list) - actual_diac}).")
-    return final_list
-
-
-def get_full_htr_char_list():
-    """ Zwraca stałą listę znaków zsynchronizowaną z mapowaniem. """
-    return [
-        '!', '"', "'", '(', ')', ',', '-', '.', '/', # 1-10
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', # 11-20
-        ':', ';', '?',                                    # 21-23
-        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', # 24-33
-        'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', # 34-43
-        'U', 'V', 'W', 'X', 'Y', 'Z',                     # 44-49
-        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', # 50-59
-        'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', # 60-69
-        'u', 'v', 'w', 'x', 'y', 'z',                     # 70-75
-        'Ó', 'ó', 'Ą', 'ą', 'Ć', 'ć', 'Ę', 'ę', 'Ł', 'ł', # 76-85
-        'Ń', 'ń', 'Ś', 'ś', 'Ź', 'ź', 'Ż', 'ż'            # 86-93
-    ]
-
-
-class CognitiveSegmentationAgent:
-    """ Agent tnący ligatury na podstawie fizycznego rozkładu atramentu. """
-    def __init__(self, whitespace_threshold=15):
-        # Próg tolerancji dla szumu skanera
-        self.whitespace_threshold = whitespace_threshold
-
-    def intelligent_cut(self, word_image_np, ctc_boundary_x, search_window):
-        ink_map = 255 - word_image_np
-        vpp = np.sum(ink_map, axis=0) # Profil VPP
-        
-        h, w = word_image_np.shape
-        start_x = max(0, int(ctc_boundary_x - search_window))
-        end_x = min(w, int(ctc_boundary_x + search_window))
-        
-        search_region = vpp[start_x:end_x]
-        if len(search_region) == 0:
-            return int(ctc_boundary_x)
-            
-        # Szukamy przerw
-        empty_spaces = np.where(search_region <= self.whitespace_threshold)[0]
-        if len(empty_spaces) > 0:
-            # Tniemy dokładnie w środku przerwy
-            return start_x + empty_spaces[len(empty_spaces) // 2]
-            
-        # Cięcie na ligaturze: lokalne minimum w regionie poszukiwań
-        local_minimum_idx = np.argmin(search_region)
-        
-        # Zabezpieczenie przed przecięciem wewnątrz szerokiej litery
-        if search_region[local_minimum_idx] > (np.max(vpp) * 0.3):
-            # Agent ignoruje CRNN i szuka prawdziwego końca znaku na prawo
-            for x in range(end_x, w):
-                if vpp[x] <= self.whitespace_threshold or (x > end_x and vpp[x] < vpp[x-1] and vpp[x] < np.max(vpp)*0.2):
-                    return x
-            return w - 1
-            
-        return start_x + local_minimum_idx
-
-
-class CurriculumDataAgent:
-    """ Agent dawkujący zniekształcenia zależnie od pewności CRNN. """
-    def __init__(self):
-        self.protective_transform = v2.Compose([
-            v2.RandomAffine(degrees=2, translate=(0.02, 0.02), fill=255)
-        ])
-        self.moderate_transform = v2.Compose([
-            v2.RandomAffine(degrees=6, scale=(0.9, 1.1), fill=255),
-            v2.RandomApply([v2.ElasticTransform(alpha=10.0, sigma=3.0)], p=0.3)
-        ])
-        self.aggressive_transform = v2.Compose([
-            v2.RandomAffine(degrees=15, translate=(0.1, 0.1), scale=(0.8, 1.2), shear=15, fill=255),
-            v2.RandomApply([v2.ElasticTransform(alpha=25.0, sigma=4.0)], p=0.8),
-            v2.RandomApply([v2.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.5)
-        ])
-
-    def apply(self, canvas_np, crnn_confidence):
-        if canvas_np is None:
-            return None
-
-        # Zachowujemy uint8, aby uniknąć szumu kwantyzacji tła
-        if np.issubdtype(canvas_np.dtype, np.floating):
-            img_uint8 = (np.clip(canvas_np, 0.0, 1.0) * 255.0).round().astype(np.uint8) if canvas_np.max() <= 1.0 else np.clip(canvas_np, 0, 255).astype(np.uint8)
-        else:
-            img_uint8 = canvas_np.astype(np.uint8, copy=False)
-
-        tensor_img = torch.from_numpy(img_uint8)
-        if tensor_img.ndim == 2:
-            tensor_img = tensor_img.unsqueeze(0)
-
-        if crnn_confidence < 0.40:
-            # Znak już jest trudny, chronimy ligatury
-            augmented = self.protective_transform(tensor_img)
-        elif crnn_confidence < 0.85:
-            # Umiarkowany poziom trudności, stosujemy umiarkowane zniekształcenia
-            augmented = self.moderate_transform(tensor_img)
-        else:
-            # Prosty znak więc wymuszamy trudniejsze warunki
-            augmented = self.aggressive_transform(tensor_img)
-
-        # Powrót do 0-255, dające pełną skalę szarości dla CapsNet
-        augmented = augmented.squeeze(0).detach().cpu()
-        if augmented.is_floating_point():
-            return (augmented.clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
-        return augmented.clamp(0, 255).numpy().astype(np.uint8)
-
-
-def generate_final_report(results, output_path="final_report.txt", plot_path="uncertainty_stats.png"):
-    """ Analizuje wyniki HTR, oblicza standardowe metryki błędu (CER, WER) oraz przeprowadza walidację
-        mechanizmu sygnalizacji niepewności i analizę najgorszych pomyłek. """
-    import matplotlib.pyplot as plt
-    total_chars = 0
-    total_dist = 0
-    total_words = len(results)
-    err_words = 0
-
-    # Statystyki mechanizmu flagowania niepewności
-    true_positives = 0  # Błąd, który model sam oznaczył jako niepewny
-    false_positives = 0  # Poprawne słowo, ale oznaczone jako niepewne
-    true_negatives = 0  # Poprawne i pewne
-    false_negatives = 0  # Błąd oznaczony, jako pewny
-
-    worst_fails = []
-
-    for res in results:
-        gt = str(res['gt'])
-        pred = str(res['pred'])
-
-        # Obliczamy dystans (ignoruąc wielkość liter dla realnej oceny wizji)
-        dist = edit_distance(gt.lower(), pred.lower())
-
-        # Filtr błędów segmentacji
-        is_seg_error = dist > max(len(gt), len(pred)) * 0.7
-
-        total_dist += dist
-        total_chars += len(gt)
-
-        if dist > 0:
-            err_words += 1
-            if not is_seg_error:
-                worst_fails.append({'gt': gt, 'pred': pred, 'dist': dist})
-
-        # Logika niepewności (bazująca na logitach CRNN)
-        is_error = dist > 0
-        is_uncertain = res.get('uncertain', False)
-
-        if is_uncertain and is_error:
-            true_positives += 1
-        elif is_uncertain and not is_error:
-            false_positives += 1
-        elif not is_uncertain and not is_error:
-            true_negatives += 1
-        elif not is_uncertain and is_error:
-            false_negatives += 1
-
-    # Obliczenia metryk
-    cer = (total_dist / max(1, total_chars)) * 100
-    wer = (err_words / max(1, total_words)) * 100
-
-    # Skuteczność flagowania: jaką część błędów model sam wyłapał jako "podejrzane"
-    recall = (true_positives / max(1, true_positives + false_negatives)) * 100
-    precision = (true_positives / max(1, true_positives + false_positives)) * 100
-
-    worst_fails = sorted(worst_fails, key=lambda x: x['dist'], reverse=True)[:10]
-
-    report = f"""RAPORT JAKOŚCI CRNN
-    1. METRYKI PODSTAWOWE:
-       - Średni CER: {cer:.2f}%
-       - Średni WER:      {wer:.2f}%
-       - Liczba przeanalizowanych słów:    {total_words}
-
-    2. DIAGNOSTYKA MECHANIZMU NIEPEWNOŚCI:
-       - Skuteczność flagowania:    {recall:.2f}%
-       - Precyzja flagowania:   {precision:.2f}%
-       - True Positives:    {true_positives}
-       - False Negatives: {false_negatives}
-
-    3. ANALIZA NAJCZĘSTSZYCH POMYŁEK WIZUALNYCH:
-    """
-    for i, fail in enumerate(worst_fails):
-        report += f"   {i + 1}. GT: '{fail['gt']}' -> Pred: '{fail['pred']}' (Dystans: {fail['dist']})\n"
-
-    report += f"""
-    4. WNIOSKI:
-       Model poprawnie oflagował {recall:.2f}% wszystkich błędów. Te {true_positives} przypadków 
-       zostało pomyślnie wyeksportowanych jako materiał treningowy dla sieci CapsNet. 
-       Wysoka skuteczność flagowania gwarantuje, że większość błędów wizualnych 
-       zostanie poddana późniejszej weryfikacji geometrycznej. """
-
-    # Wizualizacja
-    plt.figure(figsize=(10, 6))
-    error_labels = ['Oflagowane błędy (TP)', 'Przeoczone błędy (FN)']
-    error_values = [true_positives, false_negatives]
-    plt.pie(error_values, labels=error_labels, autopct='%1.1f%%', colors=['#4CAF50', '#F44336'], startangle=140)
-    plt.title(f"Zdolność CRNN do samodiagnozy błędów\n(Bazowy CER: {cer:.2f}%)")
-    plt.axis('equal')
-    plt.savefig(plot_path, dpi=300, bbox_inches='tight')
-    plt.close()
-
-    with open(output_path, "w", encoding="utf-8") as f:
-        f.write(report)
-    tqdm.write(report)
-
-
-def optimize_uncertainty_thresholds(val_results, min_recall=0.75, min_precision=0.5):
-    """ Szuka optymalnych progów. Celem jest utrzymać wyłapywanie błędów powyżej min_recall. """
-    print(f"[{now()}] Rozpoczynam Grid Search (Wymogi: Recall > {min_recall*100}%, Precision > {min_precision*100}%).")
-    
-    best_precision = 0.0
-    best_params = {}
-    
-    # Rozszerzona siatka poszukiwań
-    temperatures = [1.0, 1.5, 2.0, 2.5]
-    conf_thresholds = [0.70, 0.80, 0.90, 0.95, 0.98, 0.99]
-    margin_thresholds = [0.10, 0.15, 0.20, 0.25, 0.30]
-    
-    # Zmienne dla awaryjnych progów
-    alt_best_f1 = 0.0
-    alt_params = {}
-
-    for T in temperatures:
-        for conf in conf_thresholds:
-            for margin in margin_thresholds:
-                TP, FP, FN, TN = 0, 0, 0, 0
-                
-                for res in val_results:
-                    log_probs = res['log_probs']
-                    is_error = res['is_error']
-                    
-                    probs = torch.softmax(log_probs / T, dim=-1).squeeze(1)
-                    top2_probs, _ = torch.topk(probs, k=2, dim=-1)
-                    margins_val = top2_probs[:, 0] - top2_probs[:, 1]
-                    max_conf_val = top2_probs[:, 0]
-                    char_indices = torch.argmax(probs, dim=-1)
-                    
-                    # Ignorujemy blanki z CTC
-                    valid_chars = (char_indices != 0)
-                    uncertain_mask = (margins_val < margin) | (max_conf_val < conf)
-                    alarm_raised = bool((uncertain_mask & valid_chars).any())
-                    
-                    if alarm_raised and is_error: TP += 1
-                    elif alarm_raised and not is_error: FP += 1
-                    elif not alarm_raised and is_error: FN += 1
-                    else: TN += 1
-                        
-                precision = TP / (TP + FP) if (TP + FP) > 0 else 0
-                recall = TP / (TP + FN) if (TP + FN) > 0 else 0
-                f1_score = (2 * precision * recall) / (precision + recall) if (precision + recall) > 0 else 0
-                
-                # Zapisujemy najlepszy F1-Score na wypadek, gdyby wymagania były niemożliwe
-                if f1_score > alt_best_f1:
-                    alt_best_f1 = f1_score
-                    alt_params = {'T': T, 'conf': conf, 'margin': margin, 'Precision': precision, 'Recall': recall, 'TP': TP, 'FP': FP}
-
-                # Jeśli spełniamy minimalne wymogi, walczymy o jak najwyższą precyzję
-                if recall >= min_recall and precision >= min_precision:
-                    if precision > best_precision:
-                        best_precision = precision
-                        best_params = {'T': T, 'conf': conf, 'margin': margin, 'Precision': precision, 'Recall': recall, 'TP': TP, 'FP': FP}
-
-    # Wybór ostatecznych parametrów
-    if best_params:
-        p = best_params
-        print(f"Znaleziono optymalne progi w strefie komfortu:")
-    else:
-        p = alt_params
-        print(f"Wymogi są matematycznie nieosiągalne dla tej sieci.")
-        print("Zastosowano Fallback: Zwracam najlepszy F1:")
-
-    print(
-        f"  └─> T={p.get('T')}, Conf={p.get('conf')}, Margin={p.get('margin')} | "
-        f"Recall: {round(p.get('Recall')*100, 2)}%, Precision: {round(p.get('Precision')*100, 2)}% "
-        f"(Stosunek TP:FP = {p.get('TP')}:{p.get('FP')})"
-    )
-    
-    return p
-
-
-def calibrate_blank_threshold(model, val_loader, device, encoder, num_batches=200):
-    """ Automatycznie szuka optymalnego progu odcięcia szumu.
-        Ignoruje mały argument num_batches z wywołania na rzecz dużej próby statystycznej. """
-    
-    # Twarde nadpisanie, ignorujące num_batches=20 podawane z zewnątrz
-    num_batches = 200 
-    
-    tqdm.write(f"[{now()}] Rozpoczynam kalibrację optymalnego progu odcięcia bełkotu.")
-    model.eval()
-    
-    blank_idx = getattr(encoder, 'blank_char_index', 0)
-    
-    thresholds_to_test = [0.0, 0.10, 0.20, 0.25, 0.30, 0.35, 0.40]
-    error_counts = {t: 0 for t in thresholds_to_test}
-    total_chars = 0
-    
-    with torch.no_grad():
-        for i, batch in enumerate(val_loader):
-            if batch is None or i >= num_batches: 
-                break
-                
-            imgs, lbls = batch[0].to(device), batch[1]
-            
-            total_chars += sum(len(str(gt)) for gt in lbls)
-            
-            output = model(imgs)
-            log_probs = output[0] if isinstance(output, (tuple, list)) else output
-            
-            if float(log_probs.shape[0]) == float(imgs.size(0)):
-                log_probs = log_probs.permute(1, 0, 2)
-                
-            probs = torch.softmax(log_probs, dim=-1)
-            max_probs, _ = torch.max(probs, dim=-1)
-            
-            for thresh in thresholds_to_test:
-                if thresh == 0.0:
-                    lp_thresh = log_probs # Surowe logity, zero ingerencji
-                else:
-                    lp_thresh = log_probs.clone()
-                    mask = max_probs < thresh
-                    lp_thresh[:, :, blank_idx].masked_fill_(mask, 1e4)
-                
-                preds_strings, _ = encoder.decode_greedy(lp_thresh)
-                
-                for gt, pred in zip(lbls, preds_strings):
-                    error_counts[thresh] += edit_distance(str(gt).lower(), str(pred).lower())
-                    
-    if total_chars == 0:
-        total_chars = 1
-        
-    cer_results = {t: (error_counts[t] / total_chars) * 100 for t in thresholds_to_test}
-                    
-    best_thresh = min(cer_results, key=cer_results.get)
-    best_cer = cer_results[best_thresh]
-    
-    # Wyrzucamy na ekran wynik bazowy oraz wynik po nałożeniu wybranego filtra
-    tqdm.write(f"Baza CER bez odcięcia: {cer_results[0.0]:.2f}%")
-    tqdm.write(f"Wybrano optymalny próg odcięcia: {best_thresh} (CER: {best_cer:.2f}%) przy próbie {total_chars} znaków.")
-    
-    return best_thresh
-
-
-def build_length_balanced_sampler(iam_ds, polish_ds, alpha=0.3, min_weight=0.5, max_weight=2.0, current_epoch=0, total_epochs=17):
-    """ Tworzy sampler z płynnym harmonogramem kooperacyjnym:
-    - long: startuje wysoko (nauka sekwencji RNN), z czasem opada.
-    - polish_diacritic: startuje nisko, z czasem rośnie (dopracowanie detali na bazie).
-    - short i medium: stanowią płynny, dynamiczny bufor pośredni (współpracują z głównym trendem). """
-    polish_diacritics = set("ĄĆĘŁŃÓŚŹŻąćęłńóśźż")
-    all_categories = []
-
-    # Kategoryzacja słów z IAM_Train
-    for label in iam_ds.valid_labels:
-        if any(c in polish_diacritics for c in label):
-            all_categories.append("polish_diacritic")
-        else:
-            length = len(label)
-            cat = 'short' if length < 5 else ('medium' if length < 9 else 'long')
-            all_categories.append(cat)
-
-    # Kategoryzacja słów z PolishSynthetic_Train
-    for idx in range(len(polish_ds)):
-        w_txt = polish_ds.get_text(idx) if hasattr(polish_ds, 'get_text') else ""
-        if any(c in polish_diacritics for c in w_txt):
-            all_categories.append("polish_diacritic")
-        elif len(w_txt) < 5:
-            all_categories.append('short')
-        else:
-            all_categories.append('medium' if len(w_txt) < 9 else 'long')
-
-    category_counts = Counter(all_categories)
-    total_samples = max(len(all_categories), 1)
-    num_cats = max(len(category_counts), 1)
-
-    empirical_weights = {
-        cat: ((total_samples / (num_cats * max(count, 1))) ** alpha)
-        for cat, count in category_counts.items()
-    }
-
-    # Obliczamy postęp treningu od 0.0 do 1.0
-    progress = min(1.0, max(0, current_epoch) / max(1, total_epochs - 1))
-
-    # Z postępem epok long maleje, diacritics rosną, chodzi o to, że w pierwszych epokach chcemy nauczyć model sekwencji, a później dopracować detale
-    long_priority = 1.45 - (1.45 - 0.95) * progress
-    diacritic_priority = 0.85 + (1.55 - 0.85) * progress
-
-    # Bufor pośredni, żeby krótkie i średnie formy dostosowywały się do trendu
-    short_priority = 1.0 + 0.15 * (1.0 - progress)    # Na początku lekko wspiera krótkie formy
-    medium_priority = 1.0 + 0.10 * progress          # W późniejszej fazie lekko podbija medium jako stabilizator
-
-    visual_priority = {
-        "short": round(short_priority, 3),
-        "medium": round(medium_priority, 3),
-        "long": round(long_priority, 3),
-        "polish_diacritic": round(diacritic_priority, 3)
-    }
-
-    raw_weights_map = {
-        cat: empirical_weights.get(cat, 1.0) * visual_priority.get(cat, 1.0)
-        for cat in visual_priority
-    }
-
-    mean_w = sum(raw_weights_map.values()) / len(raw_weights_map)
-    weights_map = {
-        cat: round(min(max(w / mean_w, min_weight), max_weight), 4)
-        for cat, w in raw_weights_map.items()
-    }
-
-    weights = [weights_map[cat] for cat in all_categories]
-    balanced_sampler = WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
-    return balanced_sampler, weights_map, category_counts
 
 
 if __name__ == "__main__":
     # Gwarancja determinizmu
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
     seed_everything(3407, deterministic=True)
 
     writer = SummaryWriter(log_dir=LOG_DIR)
@@ -3853,21 +2016,19 @@ if __name__ == "__main__":
     try:
         # 'spawn' tworzy nowe procesy od zera, nie kopiując stanu CUDA z procesu głównego
         multiprocessing.set_start_method('spawn', force=True)
-        print("[INFO] Metoda startu procesów ustawiona na: spawn")
+        tqdm.write('[INFO] Metoda startu procesów ustawiona na: spawn')
     except RuntimeError:
         pass # Metoda została już ustawiona
     
+    mlflow_uri = os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
     try:
         HAS_MLFLOW = True
-        mlflow.set_tracking_uri("http://127.0.0.1:5000")
+        mlflow.set_tracking_uri(mlflow_uri)
         mlflow.set_experiment("CRNN_Word_Recognition")
         mlflow.start_run(run_name="Main_and_Finetune")
-    except (mlflow.exceptions.RestException, ConnectionError):
-        HAS_MLFLOW = False
-        print("Serwer MLflow nie odpowiada (uruchom 'mlflow server' w osobnej konsoli). Logowanie zdalne wyłączone, trening kontynuowany lokalnie.")
     except Exception as e:
         HAS_MLFLOW = False
-        print("Serwer MLflow nie odpowiada (uruchom 'mlflow server' w osobnej konsoli). Logowanie zdalne wyłączone, trening kontynuowany lokalnie.")
+        tqdm.write(f"Serwer MLflow ({mlflow_uri}) nie odpowiada ({type(e).__name__}: {e}). Logowanie zdalne wyłączone, trening kontynuowany lokalnie.")
 
     # Czyszczenie pamięci GPU i CPU przed startem
     torch.cuda.empty_cache()
@@ -3877,10 +2038,7 @@ if __name__ == "__main__":
 
     tqdm.write(f"[{now()}] Wykryto środowisko: {'DOCKER' if IS_DOCKER else 'WINDOWS'}")
 
-    # Tworzenie folderów i priorytety
-    os.makedirs(CHECKPOINT_FOLDER, exist_ok=True)
-    os.makedirs(VISUAL_DEBUG_DIR, exist_ok=True)
-
+    # Ustawienie priorytetu procesu na niższy, aby nie blokować innych zadań
     p = psutil.Process(os.getpid())
     try:
         p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS if os.name == 'nt' else 10)
@@ -3900,12 +2058,21 @@ if __name__ == "__main__":
     # Inicjalizacja modelu
     model = ResNetCRNN(num_classes).to(DEVICE)
 
-    # Przeniesienie modelu na GPU przed kompilacją
-    model = model.to(DEVICE)
+    def ema_avg(avg, model_p, num_avg):
+        """ Tworzymy EMA, żeby końcowe wagi nie reagowały nadmiernie na pojedyncze batche.
+            Zasada jest taka, że EMA nie liczy gradientów, tylko aktualizuje swoją kopię wag
+            po każdym kroku optymalizatora, podążając za modelem z pewnym opóźnieniem. """
+        if avg.is_floating_point():
+            return avg + 0.001 * (model_p - avg)
+        return model_p
 
-    # Inicjalizacja EMA i Scalera
-    ema_avg = lambda avg, model_p, num_avg: 0.999 * avg + 0.001 * model_p
-    ema_model = AveragedModel(model, avg_fn=ema_avg, device=torch.device('cpu'))
+    # Tworzymy EMA na device, żeby nie kopiować danych między CPU a GPU
+    ema_model = AveragedModel(
+        model,
+        avg_fn=ema_avg,
+        device=DEVICE,
+        use_buffers=True,
+    )
     scaler = torch.amp.GradScaler('cuda')
 
     # Zarządzanie historią i checkpointami
@@ -3967,9 +2134,9 @@ if __name__ == "__main__":
         tqdm.write(f"[{now()}] Brak historii. Nowy trening.")
 
     potential_checkpoints = [
-        CER_PATH,
         CHECKPOINT_PATH,
-        os.path.join(CHECKPOINT_FOLDER, "checkpoint.pth")
+        CER_PATH,
+        os.path.join(CHECKPOINT_FOLDER, "checkpoint.pth"),
     ]
 
     # Szukamy dostępnych wag
@@ -3986,14 +2153,9 @@ if __name__ == "__main__":
         ema_model.update_parameters(model)
         tqdm.write(f"[{now()}] EMA zsynchronizowane z wczytanymi wagami.")
 
-    scaler = torch.amp.GradScaler('cuda')
-
     # Przygotowanie danych
     if not os.path.exists(DATA_ROOT):
         Preprocessing.preprocess_iam_dataset(RAW_SOURCE_DIR, DATA_ROOT)
-
-    all_files = glob.glob(os.path.join(DATA_ROOT, "iam_words", "words", "**", "*.png"), recursive=True)
-    tqdm.write(f"[{now()}] Zaindeksowano: {len(all_files)} obrazów.")
 
     # Val transforms - spójna normalizacja
     val_transform_crnn = alb.Compose([
@@ -4011,17 +2173,18 @@ if __name__ == "__main__":
         npz_labels = npz_data['labels']
         
         for i, char in enumerate(npz_labels):
+            char_key = char.decode('utf-8') if isinstance(char, (bytes, np.bytes_)) else str(char)
             img = raw_images[i].copy() 
             if np.mean(img) > 127:
                 img = 255 - img
-            if char not in global_char_map:
-                global_char_map[char] = []
-            global_char_map[char].append(img)
+            if char_key not in global_char_map:
+                global_char_map[char_key] = []
+            global_char_map[char_key].append(img)
             
-        del npz_data, raw_images, npz_labels # Czyścimy śmieci po wczytaniu
+        del npz_data, raw_images, npz_labels
         tqdm.write(f"[{now()}] Gotowe. Zbudowano mapę dla {len(global_char_map)} unikalnych znaków PHSF.")
     else:
-        print(f'[WARNING] Brak pliku PHSF {OUTPUT_NPZ} – pomijam ładowanie glifów PHSF.')
+        tqdm.write(f'Brak pliku PHSF {OUTPUT_NPZ} – pomijam ładowanie glifów PHSF.')
 
     # Tworzenie zbioru IAM
     train_iam = IAMWordDataset(h5_path=IAM_WORDS_H5_PATH, 
@@ -4031,43 +2194,90 @@ if __name__ == "__main__":
                                split='train')
 
     val_iam = IAMWordDataset(h5_path=IAM_WORDS_H5_PATH, 
-                             transform=val_transform_crnn, # Czysty obraz
+                             transform=val_transform_crnn,
                              char_list=char_list, 
                              name="IAM_Val",
                              split='val')
 
-    # Sprawdzamy czy mamy dane syntetyczne PHSF, żeby uniknąć błędów przy pustej mapie
-    if len(global_char_map) > 0:
-        # Ręczny podział słów
-        split_idx = int(0.9 * len(polish_words_list))
-        train_polish_words = polish_words_list[:split_idx]
-        val_polish_words = polish_words_list[split_idx:]
+    # Unikalne słowa treningowe IAM dla dekodera Beam Search (bez walidacji, żeby nie zawyżać metryk)
+    iam_words = list(dict.fromkeys(train_iam.valid_labels))
 
-        train_polish = PolishSyntheticDataset(char_map=global_char_map, 
-                                              word_list=train_polish_words,
-                                              transform=get_augmentations("main"), 
-                                              num_samples=12000)
+    # Domyślne puste wartości gwarantują, że dalsze fazy (Fine-tune/Alignment)
+    # nie dostaną NameError, jeśli PHSF okaże się niedostępny lub niekompletny
+    train_polish_words = []
+    val_polish_words = []
+    train_polish = []
+    val_polish = None
 
-        val_polish = PolishSyntheticDataset(char_map=global_char_map, 
-                                            word_list=val_polish_words,
-                                            transform=val_transform_crnn, 
-                                            num_samples=1333)
-        
-        train_dataset = ConcatDataset([train_iam, train_polish])
-        val_dataset = ConcatDataset([val_iam, val_polish])
-    else:
-        print("Brak glifów PHSF – trenuję wyłącznie na zbiorze IAM!")
-        train_polish = []
+    # Wyznaczamy znaki, które faktycznie posiadają próbki obrazów w PHSF
+    available_phsf_chars = {
+        c for c, samples in global_char_map.items()
+        if samples is not None and len(samples) > 0
+    } | {" ", "_"}
+
+    # Filtrujemy słownik przed podziałem 90/10, aby puste lub nieobsługiwane słowa nie zafałszowały proporcji
+    valid_polish_words = [
+        w for w in polish_words_list
+        if isinstance(w, str) and len(w.strip()) > 0 and all(c in available_phsf_chars for c in w)
+    ]
+
+    if not global_char_map:
+        tqdm.write('Brak glifów PHSF – trenuję wyłącznie na zbiorze IAM!')
         train_dataset = train_iam
         val_dataset = val_iam
+    elif not valid_polish_words:
+        # Mapa istnieje, ale nie pokrywa żadnego słowa ze słownika
+        tqdm.write(
+            f'[{now()}] Brak słów z polish_words_list możliwych do wyrenderowania '
+            f'przy {len(global_char_map)} glifach PHSF – trenuję wyłącznie na zbiorze IAM!'
+        )
+        train_dataset = train_iam
+        val_dataset = val_iam
+    else:
+        dropped_words = len(polish_words_list) - len(valid_polish_words)
+        if dropped_words > 0:
+            tqdm.write(
+                f'[{now()}] Odfiltrowano {dropped_words}/{len(polish_words_list)} polskich słów '
+                f'z powodu brakujących glifów w PHSF.'
+            )
 
-    print(f"[{now()}] Całkowita liczba próbek: {len(train_dataset) + len(val_dataset)}")
-    print(f"[{now()}] Próbki treningowe: {len(train_dataset)}, walidacyjne: {len(val_dataset)}")
+        # Przy >= 2 słowach wymuszamy co najmniej 1 słowo w treningu i 1 w walidacji
+        if len(valid_polish_words) >= 2:
+            split_idx = min(len(valid_polish_words) - 1, max(1, int(0.9 * len(valid_polish_words))))
+            train_polish_words = valid_polish_words[:split_idx]
+            val_polish_words = valid_polish_words[split_idx:]
+        else:
+            # Pojedyncze słowo trafia wyłącznie do treningu, żeby nie dublować go w walidacji
+            train_polish_words = valid_polish_words
+            val_polish_words = []
+            tqdm.write(f'[{now()}] Tylko 1 polskie słowo po filtracji PHSF – dodaję wyłącznie do treningu.')
 
-    # Dynamiczne ważenie z priorytetem dla SHORT i MEDIUM (LONG odrobi później Transformer)
-    polish_diacritics = set("ĄĆĘŁŃÓŚŹŻąćęłńóśźż")
+        train_polish = PolishSyntheticDataset(
+            char_map=global_char_map,
+            word_list=train_polish_words,
+            transform=get_augmentations("main"),
+            num_samples=12000,
+        )
+        train_dataset = ConcatDataset([train_iam, train_polish])
 
-    sampler, dynamic_weights_map, category_counts = build_length_balanced_sampler(train_iam, train_polish)
+        # Zbiór walidacyjny PHSF tworzymy tylko wtedy, gdy ma przynajmniej jedno słowo
+        if val_polish_words:
+            val_polish = PolishSyntheticDataset(
+                char_map=global_char_map,
+                word_list=val_polish_words,
+                transform=val_transform_crnn,
+                num_samples=None,
+                deterministic=True,
+            )
+            val_dataset = ConcatDataset([val_iam, val_polish])
+        else:
+            val_dataset = val_iam
+
+    tqdm.write(f'[{now()}] Całkowita liczba próbek: {len(train_dataset) + len(val_dataset)}')
+    tqdm.write(f'[{now()}] Próbki treningowe: {len(train_dataset)}, walidacyjne: {len(val_dataset)}')
+
+    # Tworzenie hybrydowego samplera balansującego długość sekwencji i klasy
+    sampler, dynamic_weights_map, category_counts = build_length_balanced_sampler(train_dataset)
 
     tqdm.write(f"[{now()}] Liczebność klas w treningu: {dict(category_counts)}")
     weights_str = ", ".join([f"{k}: {v:.2f}" for k, v in dynamic_weights_map.items()])
@@ -4104,7 +2314,6 @@ if __name__ == "__main__":
     # Main training
     if not os.path.exists(MAIN_PHASE_COMPLETE_FILE):
         tqdm.write(f"[{now()}] Rozpoczynam Fazę Main.")
-        get_augmentations('main')
 
         decay_params = []
         no_decay_params = []
@@ -4134,12 +2343,29 @@ if __name__ == "__main__":
             epochs=EPOCHS_MAIN, pct_start=PCT_START, div_factor=DIV_FACTOR, final_div_factor=100
         )
 
-        # Przesuwamy o łączną ilość kroków przez wszystkie epoki przy wznawianiu
+        # Odtworzenie stanu optymalizatora, schedulera i scalera z checkpointu przy wznawianiu Main
         start_ep = last_total_epoch if last_total_epoch < EPOCHS_MAIN else 0
         if start_ep > 0:
-            for _ in range(start_ep * steps_per_epoch):
-                main_scheduler.step()
+            restored_states = False
+            if os.path.exists(CHECKPOINT_PATH):
+                try:
+                    resume_ckpt = torch.load(CHECKPOINT_PATH, map_location=DEVICE, weights_only=False)
+                    if isinstance(resume_ckpt, dict) and 'optimizer_state' in resume_ckpt and 'scheduler_state' in resume_ckpt:
+                        optimizer.load_state_dict(resume_ckpt['optimizer_state'])
+                        main_scheduler.load_state_dict(resume_ckpt['scheduler_state'])
+                        if 'scaler_state' in resume_ckpt and scaler is not None:
+                            scaler.load_state_dict(resume_ckpt['scaler_state'])
+                        restored_states = True
+                        tqdm.write(f"[{now()}] Przywrócono stan NAdam, OneCycleLR oraz GradScaler z checkpointu (epoka {start_ep}).")
+                    del resume_ckpt
+                except Exception as e:
+                    tqdm.write(f"[{now()}] Nie udało się przywrócić stanów optymalizatora ({type(e).__name__}: {e}). Używam fallbacku.")
 
+            if not restored_states:
+                for _ in range(start_ep * steps_per_epoch):
+                    main_scheduler.step()
+
+        # Inicjalizacja paska postępu dla epok
         patience_counter = 0
         main_epoch_bar = epoch_progress_bar(
             range(start_ep, EPOCHS_MAIN),
@@ -4150,8 +2376,7 @@ if __name__ == "__main__":
         for epoch in main_epoch_bar:
             main_epoch_bar.set_description_str(f"CRNN Main | Epoka {epoch + 1}/{EPOCHS_MAIN}")
             sampler, dynamic_weights_map, category_counts = build_length_balanced_sampler(
-                train_iam,
-                train_polish,
+                train_dataset,
                 current_epoch=epoch,
                 total_epochs=EPOCHS_MAIN,
             )
@@ -4171,21 +2396,17 @@ if __name__ == "__main__":
                 worker_init_fn=worker_init_fn
             )
 
-            # Wykonujemy trening epoki
-            current_gamma = get_focal_gamma_schedule(epoch, EPOCHS_MAIN, start_gamma=2.5, end_gamma=1.5)
-
-            # Bez głowicy kontrastowej, na początek model uczy się czytać
+            # Trening bez głowicy kontrastowej, na początek model uczy się czytać
             t_loss, e_lrs, e_moms = train_one_epoch(
                 model, train_loader, optimizer, scaler, DEVICE, encoder,
                 scheduler=main_scheduler, cat_weights=dynamic_weights_map,
-                epoch=epoch, focal_gamma=current_gamma, use_focal=False,
+                epoch=epoch, use_focal=False,
                 use_contrastive=False, writer=writer, acc_steps=ACCUMULATION_STEPS_MAIN,
             )
 
             # Aktualizacja historii uczenia
             history.setdefault('step_lrs', []).extend(e_lrs)
             history.setdefault('step_moms', []).extend(e_moms)
-            history.setdefault('focal_gamma_history', []).append(current_gamma)
 
             # Walidacja
             val_loss = evaluate_loss_only(model, val_loader, DEVICE, encoder)
@@ -4201,7 +2422,7 @@ if __name__ == "__main__":
                 writer.add_scalar('Loss/Validation_Epoch', val_loss, epoch)
 
             main_epoch_bar.set_postfix(loss=f"{t_loss:.4f}", val=f"{val_loss:.4f}")
-            tqdm.write(f"          Loss: {t_loss:.4f} | Val Loss: {val_loss:.4f} | Gamma: {current_gamma:.2f}")
+            tqdm.write(f"          Loss: {t_loss:.4f} | Val Loss: {val_loss:.4f}")
 
             last_main_epoch = epoch + 1
             # Tylko jeśli mamy nowy rekord
@@ -4212,7 +2433,7 @@ if __name__ == "__main__":
                 # Tworzymy słownik danych do zapisu
                 checkpoint_data = {
                     'model_state': model.state_dict(),
-                    'ema_state': ema_model.module.state_dict() if ema_model is not None else model.state_dict(),
+                    'ema_state': model.state_dict(),
                     'optimizer_state': optimizer.state_dict(),
                     'scheduler_state': main_scheduler.state_dict(),
                     'scaler_state': scaler.state_dict(),
@@ -4221,10 +2442,14 @@ if __name__ == "__main__":
                     'history': history
                 }
 
-                # Zapisujemy pliki na dysku
+                # Zapisujemy pliki na dysku (w CER_PATH dołączamy epoch, best_loss i ema_state)
                 torch.save(checkpoint_data, CHECKPOINT_PATH)
-                torch.save(model.state_dict(), CER_PATH) # Zapasowy model
-                tqdm.write(f"            └─> Nowy rekord! Zapisano checkpoint modelu.")
+                torch.save({
+                    'model_state': checkpoint_data['model_state'],
+                    'ema_state': checkpoint_data['ema_state'],
+                    'best_loss': checkpoint_data['best_loss'],
+                    'epoch': epoch + 1,
+                }, CER_PATH)  # Zapasowy model z metadanymi
 
             else:
                 # Jeśli błąd nie spadł, zwiększamy licznik cierpliwości
@@ -4244,14 +2469,37 @@ if __name__ == "__main__":
 
             # Zapis do MLFLOW
             if HAS_MLFLOW:
-                mlflow.log_artifact(
-                    local_path=os.path.join(VISUAL_DEBUG_DIR, "actual_scheduler_main.png"),
-                    artifact_path="schedulers" # Folder wewnątrz dashboardu
-                )
+                try:
+                    if mlflow.active_run() is not None:
+                        mlflow.log_artifact(
+                            local_path=os.path.join(VISUAL_DEBUG_DIR, "actual_scheduler_main.png"),
+                            artifact_path="schedulers" # Folder wewnątrz dashboardu
+                        )
+                except (MlflowException, OSError, ValueError, RuntimeError) as e:
+                    tqdm.write(f"[{now()}] Błąd zapisu artefaktu MLflow ({type(e).__name__}: {e}). Kontynuuję.")
 
-        final_main_path = os.path.join(CHECKPOINT_FOLDER, "WordLevelResNetCRNN.pth")
-        torch.save({'model_state': model.state_dict(), 'best_loss': best_val_loss, 'epoch': EPOCHS_MAIN},
-                   final_main_path)
+        """ Zapisywanie checkpointu fallbackowego, jeśli nie istnieje żaden inny, żeby uniknąć sytuacji,
+            w której nie mamy żadnych wag po fazie Main. """
+        fallback_epoch = locals().get('last_main_epoch', start_ep)
+        if not os.path.exists(CHECKPOINT_PATH) and not os.path.exists(CER_PATH):
+            fallback_ckpt = {
+                'model_state': model.state_dict(),
+                'best_loss': best_val_loss,
+                'epoch': fallback_epoch,
+            }
+            torch.save({
+                **fallback_ckpt,
+                'optimizer_state': optimizer.state_dict(),
+                'scheduler_state': main_scheduler.state_dict(),
+                'scaler_state': scaler.state_dict(),
+                'history': history,
+            }, CHECKPOINT_PATH)
+            torch.save(fallback_ckpt, CER_PATH)
+        elif os.path.exists(CHECKPOINT_PATH) and not os.path.exists(CER_PATH):
+            shutil.copy2(CHECKPOINT_PATH, CER_PATH)
+        elif os.path.exists(CER_PATH) and not os.path.exists(CHECKPOINT_PATH):
+            shutil.copy2(CER_PATH, CHECKPOINT_PATH)
+
         with open(MAIN_PHASE_COMPLETE_FILE, 'w') as f:
             f.write("complete")
 
@@ -4272,16 +2520,16 @@ if __name__ == "__main__":
             if isinstance(tmp_checkpoint, dict):
                 early_stopping_epoch = tmp_checkpoint.get('epoch', 0)
             else:
-                print(f"[{now()}] Plik checkpointu zawiera same wagi (brak metadanych). Przyjęto epokę 0.")
+                tqdm.write(f'[{now()}] Plik checkpointu zawiera same wagi (brak metadanych). Przyjęto epokę 0.')
 
             del tmp_checkpoint # Ręczne sprzątanie RAMu
 
         except FileNotFoundError:
-            print(f"[{now()}] Nie znaleziono pliku checkpointu. Przyjęto epokę 0.")
+            tqdm.write(f'[{now()}] Nie znaleziono pliku checkpointu. Przyjęto epokę 0.')
         except KeyError:
-            print(f"[{now()}] Brak klucza 'epoch' w checkpointcie. Przyjęto epokę 0.")
+            tqdm.write(f"[{now()}] Brak klucza 'epoch' w checkpointcie. Przyjęto epokę 0.")
         except Exception as e:
-            print(f"[{now()}] Nie udało się odczytać epoki z checkpointu ({type(e).__name__}: {e}). Przyjęto 0.")
+            tqdm.write(f'[{now()}] Nie udało się odczytać epoki z checkpointu ({type(e).__name__}: {e}). Przyjęto 0.')
             
 
     # Fine tune
@@ -4318,41 +2566,20 @@ if __name__ == "__main__":
             raise KeyError("Nie znaleziono klucza wag modelu ('model_state' ani 'model_state_dict') w wczytanym pth!")
 
         # Po wczytaniu wag synchronizujemy EMA, aby uniknąć rozbieżności przy pierwszym kroku optymalizacji
-        if isinstance(checkpoint, dict) and ('model_state' in checkpoint or 'model_state_dict' in checkpoint):
-            state_key = 'model_state' if 'model_state' in checkpoint else 'model_state_dict'
-            model.load_state_dict(checkpoint[state_key])
-        else:
-            model.load_state_dict(checkpoint)
-
+        ema_model = AveragedModel(
+            model,
+            avg_fn=ema_avg,
+            device=torch.device('cpu'),
+            use_buffers=True,
+        )
         ema_model.update_parameters(model)
-
-        # Wstępny DataLoader-y, balansujące słowa po długości i priorytetujące polskie znaki (do wyznaczenia liczby kroków)
-        epoch = 0
-        fine_sampler, dynamic_weights_map, _ = build_length_balanced_sampler(
-            train_iam,
-            train_polish,
-            current_epoch=epoch,
-            total_epochs=EPOCHS_FINE_TUNE,
-        )
-        train_loader = DataLoader(
-            fine_tune_dataset, batch_size=BATCH_SIZE, sampler=fine_sampler, shuffle=False,
-            num_workers=WORKERS_FINE, collate_fn=collate_fn_dynamic,
-            pin_memory=False, persistent_workers=False, worker_init_fn=worker_init_fn
-        )
-        val_loader = DataLoader(
-        val_dataset, 
-        batch_size=BATCH_SIZE, 
-        shuffle=False,
-        num_workers=WORKERS_FINE,
-        collate_fn=collate_fn_dynamic, 
-        pin_memory=False
-    )
 
         decay_params = []
         no_decay_params = []
 
         for name, param in model.named_parameters():
-            if not param.requires_grad: continue
+            if not param.requires_grad:
+                continue
             """ Nie stosujemy weight decay dla biasów i BatchNorm, bias to po prostu przesunięcie, a BatchNorm ma już własny mechanizm
                 normalizacji wag i statystyk, przez co nakładanie na nie dodatkowej kary L2 (weight decay) prowadzi do
                 konfliktu optymalizacyjnego i może destabilizować trening. """
@@ -4361,30 +2588,78 @@ if __name__ == "__main__":
             else:
                 decay_params.append(param)
 
-        """ Zmiana optymalizatora dla fazy Fine-tune:
-            Zastąpienie adaptacyjnego optymalizatora klasycznym SGD z pędem.
-            Uzasadnienie: Klasyczny SGD przy niskim Learning Rate (1e-4 -> 1e-6) pozwala 
-            na powolne, delikatne osiadanie w znalezionym ostrym minimum. 
-            Algorytmy adaptacyjne ze swoim własnym pędem drugiego rzędu 
-            mogłyby tu działać zbyt agresywnie i wybić model z perfekcyjnego dołka.
-            Zmniejszono weight_decay do 1e-6, aby zapobiec amnezji modelu. """
+        # Ustalanie batch_size, efektywnego wsadu i lr dla fazy Fine tune
+        ft_batch_size = int(BATCH_SIZE)
+        ft_effective_batch = ft_batch_size * max(1, int(ACCUMULATION_STEPS_FINE))
+        ft_lr = 1e-3 * (ft_effective_batch / 32.0)
+
+        """ Zmiana optymalizatora dla fazy Fine tune:
+            Zastąpienie adaptacyjnego optymalizatora klasycznym SGD z pędem oraz małym wsadem.
+            Uzasadnienie: Klasyczny SGD przy małym batch_size i wygaszanym Learning Rate
+            pozwala na stabilne osiadanie w płaskim minimum, które lepiej generalizuje
+            na niewidziane pismo ręczne niż ostre minima dużych wsadów.
+            Zmniejszono weight_decay do 1e-6, aby zapobiec zapominaniu cech z fazy MAIN. """
         optimizer = optim.SGD([
-            {'params': decay_params, 'weight_decay': 1e-6}, # Ochrona przed zerowaniem wag
+            {'params': decay_params, 'weight_decay': 1e-6},  # Ochrona przed zerowaniem wag
             {'params': no_decay_params, 'weight_decay': 0.0}
-        ], lr=1e-4, momentum=0.9, nesterov=True)
+        ], lr=ft_lr, momentum=0.9, nesterov=True)
 
-        total_fine_steps = math.ceil(EPOCHS_FINE_TUNE * len(train_loader) / ACCUMULATION_STEPS_FINE)
-        
-        # Opadanie do 1e-6 zapewni płynne osiadanie po początkowej eksploracji
-        fine_scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_fine_steps, eta_min=1e-6)
+        # Przeliczenie całkowitej liczby kroków optymalizatora dla fine_scheduler (z uwzględnieniem drop_last)
+        est_samples_per_epoch = len(fine_tune_dataset)
+        ft_batches_per_epoch = (
+            est_samples_per_epoch // ft_batch_size
+            if est_samples_per_epoch > ft_batch_size
+            else 1
+        )
+        ft_steps_per_epoch = max(1, math.ceil(ft_batches_per_epoch / ACCUMULATION_STEPS_FINE))
+        ft_total_steps = max(1, EPOCHS_FINE_TUNE * ft_steps_per_epoch)
 
-        """ Nie wyliczamy bazowego błędu na starcie, ponieważ SWA często wywołuje początkowy skok straty
-            szukając płaskiego minimum. Sztywny próg zablokowałby zapis wczesnych epok. """
-        best_fine_loss = float('inf')
+        """ Ostateczne ustawienia harmonogramu OneCycleLR w fazie fine tune, żeby model mógł delikatnie dostroić się
+            do trudniejszych przykładów, zachowując stabilność uczenia """
+        fine_scheduler = optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr=ft_lr,
+            total_steps=ft_total_steps,
+            pct_start=0.1,
+            anneal_strategy="cos",
+            div_factor=10.0,
+            final_div_factor=100.0,
+        )
+
+        # Wczytanie najlepszego rekordu straty walidacyjnej z fazy Main, aby wiedzieć, kiedy poprawa nastąpiła
+        raw_loss = checkpoint.get('best_loss') if isinstance(checkpoint, dict) else None
+        best_fine_loss = float(raw_loss) if raw_loss is not None else float('inf')
+        fine_improved = False
 
         # Wprowadzamy mechanizm Early Stopping, aby zabezpieczyć model przed przeuczeniem po 3. epoce
         patience = 3
         patience_counter = 0
+
+        use_pin_memory = torch.cuda.is_available()
+
+        # Zabezpieczenie przed brakiem zmiennej early_stopping_epoch przy wznawianiu
+        base_epoch = EPOCHS_MAIN
+        if 'early_stopping_epoch' in locals():
+            base_epoch = early_stopping_epoch
+        elif 'checkpoint' in locals() and isinstance(checkpoint, dict) and 'epoch' in checkpoint:
+            base_epoch = checkpoint['epoch']
+
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=ft_batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_fn_dynamic,
+            pin_memory=use_pin_memory,
+        )
+
+        tqdm.write(f"[{now()}] Rozpoczynamy Fazę Fine-tune (ft_batch_size={ft_batch_size})")
+        model.set_dropout(0.15)
+
+        # Zwalniamy loader z fazy MAIN przed startem fazy Fine-tune
+        if 'train_loader' in locals():
+            del train_loader
+            gc.collect()
 
         fine_epoch_bar = epoch_progress_bar(
             range(EPOCHS_FINE_TUNE),
@@ -4394,50 +2669,40 @@ if __name__ == "__main__":
         )
         for epoch in fine_epoch_bar:
             fine_epoch_bar.set_description_str(f"CRNN Fine-tune | Epoka {epoch + 1}/{EPOCHS_FINE_TUNE}")
-            # Zabezpieczenie przed brakiem zmiennej early_stopping_epoch przy wznawianiu
-            base_epoch = EPOCHS_MAIN
-            if 'early_stopping_epoch' in locals():
-                base_epoch = early_stopping_epoch
-            else:
-                # Próbujemy odzyskać epokę z historii lub wczytanego checkpointu
-                if 'checkpoint' in locals() and isinstance(checkpoint, dict) and 'epoch' in checkpoint:
-                    base_epoch = checkpoint['epoch']
-
             current_total_epoch = base_epoch + epoch + 1
 
-            # Aktualizacja samplera, train_loader i val_loader dla bieżącej epoki Fine tune
+            # Zwolnienie poprzedniego train_loader przed utworzeniem nowego samplera
+            if 'train_loader' in locals():
+                del train_loader
+                gc.collect()
+
+            # Aktualizacja samplera i train_loader dla bieżącej epoki Fine-tune
             fine_sampler, dynamic_weights_map, _ = build_length_balanced_sampler(
-                train_iam,
-                train_polish,
+                fine_tune_dataset,
                 current_epoch=epoch,
                 total_epochs=EPOCHS_FINE_TUNE,
             )
+            sampler_len = len(fine_sampler) if hasattr(fine_sampler, "__len__") else len(fine_tune_dataset)
             train_loader = DataLoader(
-                fine_tune_dataset, batch_size=BATCH_SIZE, sampler=fine_sampler, shuffle=False,
-                num_workers=WORKERS_FINE, collate_fn=collate_fn_dynamic,
-                pin_memory=False, persistent_workers=False, worker_init_fn=worker_init_fn
-            )
-            val_loader = DataLoader(
-                val_dataset, 
-                batch_size=BATCH_SIZE, 
+                fine_tune_dataset,
+                batch_size=ft_batch_size,
+                sampler=fine_sampler,
                 shuffle=False,
-                num_workers=0,
-                collate_fn=collate_fn_dynamic, 
-                pin_memory=False
+                num_workers=WORKERS_FINE,
+                collate_fn=collate_fn_dynamic,
+                pin_memory=use_pin_memory,
+                persistent_workers=False,
+                worker_init_fn=worker_init_fn,
+                drop_last=(sampler_len > ft_batch_size),
             )
 
-            tqdm.write(f"[{now()}] Rozpoczynamy Fazę Fine-tune")
-            model.set_dropout(0.15)
-
-            # Gamma scheduling dla fine tune (niższe wartości)
-            current_gamma = get_focal_gamma_schedule(epoch, EPOCHS_FINE_TUNE, start_gamma=2.0, end_gamma=1.2)
-
+            # Wykonujemy trening epoki z użyciem kontrastowego CTC/Focal Loss, z dynamicznymi wagami i EMA
             train_loss, e_lrs, e_moms = train_one_epoch(
-                model, train_loader, optimizer, scaler, DEVICE, encoder, 
+                model, train_loader, optimizer, scaler, DEVICE, encoder,
                 cat_weights=dynamic_weights_map, scheduler=fine_scheduler,
                 ema_model=ema_model, epoch=current_total_epoch,
-                label_smoothing=0.02, focal_gamma=current_gamma,
-                use_focal=True, 
+                label_smoothing=0.02,
+                use_focal=True,
                 acc_steps=ACCUMULATION_STEPS_FINE,
                 use_contrastive=True, writer=writer
             )
@@ -4446,6 +2711,7 @@ if __name__ == "__main__":
             history.setdefault('step_lrs', []).extend(e_lrs)
             history.setdefault('step_moms', []).extend(e_moms)
 
+            # Logujemy aktualny learning rate i stratę treningową do TensorBoard
             current_lr = optimizer.param_groups[0]['lr']
             if writer:
                 writer.add_scalar('LR/Fine_Tune', current_lr, epoch)
@@ -4457,9 +2723,8 @@ if __name__ == "__main__":
                 co jest kluczowe dla dekodera zachłannego (Greedy) oraz 
                 nadchodzącej w architekturze sieci CapsNet. """
             val_loss = evaluate_loss_only(
-                model, val_loader, DEVICE, encoder, 
-                use_focal=True, 
-                focal_gamma=current_gamma
+                model, val_loader, DEVICE, encoder,
+                use_focal=False,
             )
             fine_epoch_bar.set_postfix(loss=f"{train_loss:.4f}", val=f"{val_loss:.4f}")
             tqdm.write(f"          Fine Loss: {val_loss:.4f}")
@@ -4470,85 +2735,91 @@ if __name__ == "__main__":
             # Zapisujemy model po poprawie, używamy early stopping
             if val_loss < best_fine_loss:
                 best_fine_loss = val_loss
+                fine_improved = True
                 torch.save({
                     'model_state': model.state_dict(),
                     'ema_state': ema_model.module.state_dict() if ema_model is not None else model.state_dict(),
+                    'best_loss': best_fine_loss,
                     'epoch': current_total_epoch,
-                    'gamma': current_gamma,
                 }, CER_PATH)
                 tqdm.write("              └─> Nowy rekord! Zapisano checkpoint modelu i wagi EMA.")
-                patience_counter = 0  # Resetujemy licznik przy poprawie
+                patience_counter = 0
             else:
                 patience_counter += 1
                 tqdm.write(f"              └─> Brak poprawy (Cierpliwość: {patience_counter}/{patience})")
                 if patience_counter >= patience:
                     tqdm.write("              └─> Early Stopping: Przerywamy fine-tuning, aby uniknąć przeuczenia.")
                     break
-        
-        tqdm.write(f"[{now()}] Przywracanie wag z rekordowej epoki Fine  =tune.")
+
+        fine_epoch_bar.close()
+
+        # Jawne czyszczenie pamięci po zakończeniu pętli Fine-tune
+        for _obj_name in ('train_loader', 'fine_sampler', 'fine_tune_dataset', 'train_iam', 'train_polish', 'fine_scheduler'):
+            if _obj_name in globals():
+                del globals()[_obj_name]
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        tqdm.write(f"[{now()}] Przywracanie wag z rekordowej epoki Fine-tune.")
         
         # Odtwarzamy z dysku model, który pobił rekord w pętli
-        checkpoint = torch.load(CER_PATH, map_location=DEVICE, weights_only=False)
+        restore_path = CER_PATH if os.path.exists(CER_PATH) else best_ckpt_path
+        checkpoint = torch.load(restore_path, map_location='cpu', weights_only=False)
+        if not isinstance(checkpoint, dict):
+            raise TypeError(f"Nieobsługiwany format checkpointu: {type(checkpoint).__name__}")
+
+        # Sprawdzamy, czy wczytany checkpoint zawiera klucz 'epoch' i czy jest to liczba całkowita
+        raw_epoch = checkpoint.get('epoch')
+        final_epoch = raw_epoch if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else int(locals().get('current_total_epoch', base_epoch) or 0)
+        raw_state = next((checkpoint[k] for k in ('model_state', 'model_state_dict') if isinstance(checkpoint.get(k), dict) and checkpoint[k]), None)
+        if raw_state is None and checkpoint and all(torch.is_tensor(v) for v in checkpoint.values()):
+            raw_state = checkpoint
         
-        if isinstance(checkpoint, dict):
-            # Priorytetowe ładowanie wag EMA
-            if 'ema_state' in checkpoint:
-                model.load_state_dict(checkpoint['ema_state'])
-                if 'ema_model' in locals() and ema_model is not None:
-                    # Zapisujemy EMA do modelu, aby uniknąć rozbieżności przy ewaluacji
-                    ema_state = checkpoint['ema_state']
-                    if any(k.startswith("module.") for k in ema_state.keys()):
-                        ema_model.load_state_dict(ema_state, strict=False)
-                    else:
-                        ema_model.module.load_state_dict(ema_state, strict=False)
-                    tqdm.write(f"[{now()}] Pomyślnie załadowano wygładzone wagi EMA/SWA rekordu.")
-            # Fallback do klasycznych wag
-            else:
-                state_key = 'model_state' if 'model_state' in checkpoint else ('model_state_dict' if 'model_state_dict' in checkpoint else None)
-                if state_key is not None:
-                    model.load_state_dict(checkpoint[state_key])
-                elif any(torch.is_tensor(v) for v in checkpoint.values()):
-                    model.load_state_dict(checkpoint)
-                else:
-                    raise KeyError("Nie znaleziono klucza wag modelu w wczytanym pth!")
-                tqdm.write(f"[{now()}] Załadowano surowe wagi modelu (brak EMA w pliku).")
-                
-            final_epoch = checkpoint.get('epoch', current_total_epoch)
-            
-            # Próba odzyskania gammy z checkpointu
-            eval_gamma = checkpoint.get('gamma', current_gamma)
-        else:
-            final_epoch = current_total_epoch
-            eval_gamma = current_gamma
+        # Jeśli jest EMA, to wczytujemy ją i usuwamy z pamięci, aby nie zajmowała VRAM
+        raw_ema = checkpoint.get('ema_state') if locals().get('fine_improved') else None
+        ema_state = {k[7:] if k.startswith('module.') else k: v for k, v in raw_ema.items() if k != 'n_averaged'} if isinstance(raw_ema, dict) else None
+        del checkpoint, raw_ema
 
-        # Wymuszamy tryb ewaluacji (zamraża Dropout i BatchNorm)
+        if not ema_state and raw_state is None:
+            raise KeyError("Nie znaleziono klucza wag modelu w wczytanym pth!")
+
+        # Rozpoczynamy ewaluację końcową, aby upewnić się, że zapisany rekord jest faktycznie najlepszy
         model.eval()
+        if ema_state:
+            model.load_state_dict(ema_state)
+            final_fine_loss = evaluate_loss_only(model, val_loader, DEVICE, encoder, use_focal=False)
+            if raw_state is not None and not (math.isfinite(final_fine_loss) and final_fine_loss <= best_fine_loss):
+                model.load_state_dict(raw_state)
+                final_fine_loss = best_fine_loss if math.isfinite(best_fine_loss) else evaluate_loss_only(model, val_loader, DEVICE, encoder, use_focal=False)
+                tqdm.write(f"[{now()}] EMA gorsze od model_state — przywrócono surowe wagi ({final_fine_loss:.4f}).")
+            else:
+                tqdm.write(f"[{now()}] Wybrano wagi EMA rekordu ({final_fine_loss:.4f})." if math.isfinite(final_fine_loss) else f"[{now()}] Ostrzeżenie: niefinity loss EMA ({final_fine_loss:.4f}), brak model_state.")
+        else:
+            model.load_state_dict(raw_state)
+            del raw_state
+            raw_state = None
+            final_fine_loss = evaluate_loss_only(model, val_loader, DEVICE, encoder, use_focal=False)
+            tqdm.write(f"[{now()}] Załadowano surowe wagi model_state ({final_fine_loss:.4f}).")
+        del raw_state, ema_state
 
-        # Potwierdzenie ostatecznego błędu na wyostrzonych wagach
-        final_fine_loss = evaluate_loss_only(
-                model, val_loader, DEVICE, encoder, 
-                use_focal=True, 
-                focal_gamma=eval_gamma  # Używa gammy z momentu bicia rekordu
-            )
         tqdm.write(f"[{now()}] Potwierdzony ostateczny loss fazy Fine-tune: {final_fine_loss:.4f}")
-
-        # Nadpisujemy plik docelowy pełną paczką z EMA i prawidłowymi metadanymi
+        saved_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        if 'ema_model' in locals() and ema_model is not None:
+            ema_model.module.load_state_dict(saved_state, strict=True)
         torch.save({
-            'model_state': model.state_dict(),
-            'ema_state': ema_model.module.state_dict() if 'ema_model' in locals() and ema_model is not None else model.state_dict(),
-            'best_loss': final_fine_loss,
+            'model_state': saved_state,
+            'ema_state': saved_state,
+            'best_loss': final_fine_loss if math.isfinite(final_fine_loss) else best_fine_loss,
             'epoch': final_epoch,
-            'gamma': eval_gamma # Zapisujemy gammę na przyszłość
         }, CER_PATH)
+        del saved_state
 
-        # Flaga potwierdzająca przejście do Alignmentu
         with open(FINE_COMPLETE_FILE, 'w') as f:
             f.write(f"Zakończono: {time.ctime()}")
-
-        # Zwolnienie pamięci (val_dataset jest później używany)
-        del train_dataset, train_loader
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # Klastrowanie Cech
     if os.path.exists(FINE_COMPLETE_FILE) and not os.path.exists(ALIGNMENT_COMPLETE_FILE):
@@ -4566,6 +2837,15 @@ if __name__ == "__main__":
 
         model.to(DEVICE)
 
+        # Zapis bazowej kopii wag sprzed Alignment (do walidacji CER/WER i ewentualnego rollbacku po pętli)
+        baseline_ckpt_path = os.path.join(CHECKPOINT_FOLDER, "pre_alignment_best.pth")
+        torch.save({
+            'epoch': checkpoint.get('epoch', 0) if isinstance(checkpoint, dict) else 0,
+            'model_state': {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            'best_loss': checkpoint.get('best_loss', float('inf')) if isinstance(checkpoint, dict) else float('inf'),
+        }, baseline_ckpt_path)
+        tqdm.write(f"[{now()}] Zapisano bazowy checkpoint sprzed Alignment: {baseline_ckpt_path}")
+
         # Zamrożenie wizualnego ekstraktora
         for param in model.cnn.parameters():
             param.requires_grad = False
@@ -4573,27 +2853,32 @@ if __name__ == "__main__":
         tqdm.write(f"[{now()}] Zamrożono kręgosłup ResNet. Trenowanie wyłącznie BiLSTM i Głowic Projekcyjnych.")
 
         if 'fine_tune_dataset' not in locals():
-            print(f"[{now()}] Odtwarzanie zbioru danych dla wznawianej fazy Alignment.")
-            if 'train_dataset' in locals():
-                fine_tune_dataset = train_dataset
-            else:
-                # Tworzymy zbiór od nowa
-                fine_transforms = get_augmentations("fine_tune")
+            tqdm.write(f'[{now()}] Odtwarzanie zbioru danych dla fazy Alignment z augmentacjami fine_tune.')
+            fine_transforms = get_augmentations("fine_tune")
 
-                # IAM, dla przyzwyczajenia modelu do naturalnego pisma
-                train_iam = IAMWordDataset(h5_path=IAM_WORDS_H5_PATH, transform=fine_transforms,
-                                       char_list=char_list, name="IAM_Train", split='train')
+            # IAM, dla przyzwyczajenia modelu do naturalnego pisma
+            train_iam = IAMWordDataset(
+                h5_path=IAM_WORDS_H5_PATH,
+                transform=fine_transforms,
+                char_list=char_list,
+                name="IAM_Train",
+                split='train',
+            )
 
-                # PHSF, żeby nie zapominał polskich znaków
+            # PHSF, żeby nie zapominał polskich znaków (z tą samą ochroną przed pustą mapą lub listą słów)
+            phsf_train_words = train_polish_words if 'train_polish_words' in locals() else polish_words_list
+            if len(global_char_map) > 0 and phsf_train_words:
                 train_polish = PolishSyntheticDataset(
                     char_map=global_char_map,
-                    word_list=train_polish_words if 'train_polish_words' in locals() else polish_words_list,
+                    word_list=phsf_train_words,
                     transform=fine_transforms,
-                    num_samples=12000
+                    num_samples=12000,
                 )
-                
-                # Łączymy zbiory
                 fine_tune_dataset = ConcatDataset([train_iam, train_polish])
+            else:
+                tqdm.write(f"[{now()}] Brak glifów lub słów PHSF – faza Alignment wyłącznie na zbiorze IAM.")
+                train_polish = []
+                fine_tune_dataset = train_iam
 
         # Zbieranie aktywnych parametrów
         decay_params = []
@@ -4606,7 +2891,7 @@ if __name__ == "__main__":
                 decay_params.append(param)
 
         # Inicjalizacja Center Loss
-        center_criterion = CenterLoss(num_classes=num_classes, feat_dim=128, device=DEVICE)
+        center_criterion = CenterLoss(num_classes=num_classes, feat_dim=1024, device=DEVICE)
         
         # Optymalizator dla samych centroidów (wymaga wyższego LR)
         optimizer_center = optim.SGD(center_criterion.parameters(), lr=0.5)
@@ -4629,6 +2914,10 @@ if __name__ == "__main__":
         # Bezpieczne pobranie bazowej epoki przed startem klastrowania
         safe_base = early_stopping_epoch if 'early_stopping_epoch' in locals() else last_total_epoch
 
+        # Początkowe wartości, w fazie Aligment zaczynamy od nieskończoności, żeby każdy pierwszy wynik był lepszy i zapisywał się jako rekord
+        best_align_loss = float('inf')
+        best_align_saved = False
+
         align_epoch_bar = epoch_progress_bar(
             range(EPOCHS_ALIGN),
             total_epochs=EPOCHS_ALIGN,
@@ -4640,13 +2929,6 @@ if __name__ == "__main__":
             current_align_epoch = epoch + 1
             current_total_epoch = safe_base + current_align_epoch
             
-            # Dynamiczna gamma dla fazy Alignment
-            current_gamma_align = get_focal_gamma_schedule(
-                epoch, EPOCHS_ALIGN, start_gamma=1.5, end_gamma=1.1
-            )
-            
-            tqdm.write(f"[{now()}] Epoka {current_align_epoch}/{EPOCHS_ALIGN} Alignment (Gamma: {current_gamma_align:.2f})")
-            
             # Włączamy tryb train, ale wymuszamy Dropout na poziomie 0.1, żeby utrzymać stabilność
             model.set_dropout(0.1)
 
@@ -4654,7 +2936,7 @@ if __name__ == "__main__":
             train_loss, _, _ = train_one_epoch(
                 model, train_loader_align, optimizer_align, scaler, DEVICE, encoder, 
                 cat_weights=dynamic_weights_map, scheduler=None, # Brak schedulera - stały, niski LR
-                epoch=current_total_epoch, label_smoothing=0.01, focal_gamma=current_gamma_align, 
+                epoch=current_total_epoch, label_smoothing=0.01,
                 use_focal=True,
                 acc_steps=ACCUMULATION_STEPS_FINE,
                 use_contrastive=True,
@@ -4668,8 +2950,7 @@ if __name__ == "__main__":
             # Szybka walidacja, by upewnić się, że CTC Loss nie rośnie
             align_val_loss = evaluate_loss_only(
                 model, val_loader, DEVICE, encoder, 
-                use_focal=True,
-                focal_gamma=current_gamma_align 
+                use_focal=True
             )
             align_epoch_bar.set_postfix(loss=f"{train_loss:.4f}", val=f"{align_val_loss:.4f}")
             tqdm.write(f"          Align Loss: {align_val_loss:.4f} | Aux (Center/Sep) Aktywne")
@@ -4677,6 +2958,7 @@ if __name__ == "__main__":
             # Gwarancja zapisu najlepszego wyniku
             if align_val_loss < best_align_loss:
                 best_align_loss = align_val_loss
+                best_align_saved = True
                 
                 final_aligned_path = os.path.join(CHECKPOINT_FOLDER, "CRNN_Aligned_for_CapsNet.pth")
                 
@@ -4698,20 +2980,70 @@ if __name__ == "__main__":
                 
                 tqdm.write(f"              └─> Nowy rekord Alignment! Zapisano checkpoint pod CapsNet.")
 
-        # Zapis awaryjny tylko wtedy, gdy w pętli nie zapisano żadnego rekordu
+        # Po zakończeniu pętli Alignment, sprawdzamy walidację CER/WER i ewentualnie przywracamy wagi sprzed Alignment
         final_aligned_path = os.path.join(CHECKPOINT_FOLDER, "CRNN_Aligned_for_CapsNet.pth")
-        if not os.path.exists(final_aligned_path):
-            torch.save({
-                'model_state': model.state_dict(),
-                'best_loss': best_align_loss,
-                'epoch': safe_base + EPOCHS_ALIGN
-            }, final_aligned_path)
+        if locals().get("best_align_saved", False) and os.path.exists(final_aligned_path):
+            best_align_ckpt = torch.load(final_aligned_path, map_location=DEVICE, weights_only=False)
+            if isinstance(best_align_ckpt, dict) and 'model_state' in best_align_ckpt:
+                model.load_state_dict(best_align_ckpt['model_state'])
+                model.to(DEVICE)
+            del best_align_ckpt
 
-            torch.save({
-                'model_state': model.state_dict(),
-                'best_loss': best_align_loss,
-                'epoch': safe_base + EPOCHS_ALIGN
-            }, CER_PATH)
+        # Tworzymy loader walidacyjny dla Alignment, żeby ocenić CER/WER
+        align_val_loader = DataLoader(
+            val_dataset,
+            batch_size=1,
+            shuffle=False,
+            collate_fn=collate_fn_dynamic,
+            num_workers=0,
+        )
+        post_align_metrics = evaluate_full_metrics(model, align_val_loader, DEVICE, encoder, decoder=None)
+        post_align_cer = float(post_align_metrics.get("overall", {}).get("cer", float("inf")))
+        post_align_wer = float(post_align_metrics.get("overall", {}).get("wer", float("inf")))
+
+        final_aligned_path = os.path.join(CHECKPOINT_FOLDER, "CRNN_Aligned_for_CapsNet.pth")
+        baseline_ckpt_path = os.path.join(CHECKPOINT_FOLDER, "pre_alignment_best.pth")
+        if os.path.exists(baseline_ckpt_path):
+            try:
+                pre_ckpt = torch.load(baseline_ckpt_path, map_location="cpu", weights_only=False)
+                pre_state = (
+                    pre_ckpt.get("ema_state")
+                    or pre_ckpt.get("model_state")
+                    or pre_ckpt.get("model_state_dict")
+                )
+                if isinstance(pre_state, dict):
+                    backup_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    model.load_state_dict(pre_state, strict=False)
+                    model.to(DEVICE)
+                    pre_align_metrics = evaluate_full_metrics(model, align_val_loader, DEVICE, encoder, decoder=None)
+                    pre_align_cer = float(pre_align_metrics.get("overall", {}).get("cer", float("inf")))
+                    if post_align_cer > pre_align_cer + 1.0:
+                        tqdm.write(
+                            f"[{now()}] Rollback Alignment: CER wzrosło z {pre_align_cer:.2f}% na {post_align_cer:.2f}%. Przywracam wagi sprzed Alignment."
+                        )
+                        model.load_state_dict(pre_state, strict=False)
+                        model.to(DEVICE)
+                        restored_ckpt = {
+                            "epoch": safe_base + EPOCHS_ALIGN,
+                            "model_state": model.state_dict(),
+                            "best_loss": pre_ckpt.get("best_loss", best_align_loss),
+                        }
+                        torch.save(restored_ckpt, final_aligned_path)
+                        torch.save(restored_ckpt, CER_PATH)
+                    else:
+                        model.load_state_dict({k: v.to(DEVICE) for k, v in backup_state.items()}, strict=False)
+                        tqdm.write(
+                            f"[{now()}] Walidacja po Alignment: CER {post_align_cer:.2f}% (przed: {pre_align_cer:.2f}%), WER {post_align_wer:.2f}%."
+                        )
+                    del backup_state
+                del pre_ckpt
+            except Exception as e:
+                tqdm.write(f"[{now()}] Ostrzeżenie podczas walidacji po Alignment ({type(e).__name__}: {e}).")
+
+        del align_val_loader
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         with open(ALIGNMENT_COMPLETE_FILE, 'w') as f:
             f.write(f"Zakończono: {time.ctime()}")
@@ -4746,17 +3078,13 @@ if __name__ == "__main__":
         
         # Beam search, żeby poradzić sobie z kompletnym nonsensem
         try:
+            # Dopiero w try, bo nie jest to wymagane do samego treningu, żeby nie przerywać procesu, jeśli ktoś nie ma pyctcdecode
             from pyctcdecode import build_ctcdecoder
             ctc_vocab = ["" if c == "[blank]" else c for c in encoder.char_list]
-            
-            # Bezpieczne pobranie angielskiego słownika z IAM (żeby LM nie przerabiał angielskiego na polski)
-            iam_words = []
-            if 'train_iam' in locals() and hasattr(train_iam, 'valid_labels'):
-                iam_words = list(set(train_iam.valid_labels))
-            
-            # Hybrydowy Model Językowy (Polski + Angielski)
-            combined_unigrams = polish_words_list + iam_words
-            
+
+            # Polski + Angielski
+            combined_unigrams = list(dict.fromkeys(polish_words_list + iam_words))
+
             beam_decoder = build_ctcdecoder(ctc_vocab, unigrams=combined_unigrams)
             tqdm.write(f"[{now()}] Zainicjalizowano pyctcdecode do korekty wizji (Słownik: {len(combined_unigrams)} słów).")
         except ImportError:
@@ -4769,54 +3097,96 @@ if __name__ == "__main__":
         # Wstrzyknięcie znalezionego progu do encodera na stałe
         encoder.blank_threshold = best_blank_thresh
 
-        tqdm.write(f"[{now()}] Skanowanie walidacji do kalibracji progów niepewności.")
-
         val_calibration_data = []
+        eval_records = []
         with torch.no_grad():
             for batch in tqdm(export_loader, desc="Zbieranie logitów"):
-                if batch is None: continue
+                if batch is None:
+                    continue
                 imgs, lbls = batch[0].to(DEVICE), batch[1]
-                
+
                 output = model(imgs)
                 lp = output[0] if isinstance(output, (tuple, list)) else output
-                if float(lp.shape[0]) == float(imgs.size(0)): 
+                if lp.dim() == 3 and lp.shape[0] == imgs.size(0) and lp.shape[1] != imgs.size(0):
                     lp = lp.permute(1, 0, 2)
-                    
-                # Użycie Beam Search zamiast Greedy dla metryk i progów
-                if beam_decoder:
 
-                    # Permutacja na (N, T, C) dla iteracji po poszczególnych próbkach w batchu
-                    lp_cpu = lp.permute(1, 0, 2).cpu().numpy()
-                    
-                    # Dekodujemy wszystkie sekwencje w batchu używając list comprehension
-                    preds_strings = [beam_decoder.decode(seq) for seq in lp_cpu]
+                # Beam Search + Visual Veto lub Greedy, żeby porównać wyniki obu metod, prostej i złożonej
+                if beam_decoder:
+                    preds_strings = encoder.decode_beam_search(lp, beam_decoder)
                 else:
                     preds_strings, _ = encoder.decode_greedy(lp)
-                    
-                lp_b = lp.permute(1, 0, 2)
-                
-                for gt, pred, logit in zip(lbls, preds_strings, lp_b):
+
+                lp_b_cpu = lp.detach().permute(1, 0, 2).cpu().float()
+                del imgs, output, lp
+
+                for gt, pred, logit in zip(lbls, preds_strings, lp_b_cpu):
+                    gt_s, pred_s = str(gt), str(pred)
+                    logit_cpu = logit.unsqueeze(1).clone(memory_format=torch.contiguous_format)
+                    eval_records.append((gt_s, pred_s, logit_cpu))
                     val_calibration_data.append({
-                        'log_probs': logit.unsqueeze(1),
-                        'is_error': str(gt) != str(pred)
+                        'log_probs': logit_cpu,
+                        'is_error': gt_s != pred_s
                     })
-        
+                del lp_b_cpu
+
         # Uruchomienie Grid Search i wyciągnięcie najlepszych parametrów, dążymy do wyłapania 2/3 błędów
         best_params = optimize_uncertainty_thresholds(val_calibration_data, min_recall=0.66, min_precision=0.50)
+        del val_calibration_data
+
         OPT_T = best_params.get('T', 1.5)
         OPT_CONF = best_params.get('conf', 0.75)
         OPT_MARGIN = best_params.get('margin', 0.15)
 
+        # Budowa raportu z już zebranych logitów CPU (bez drugiego przejścia modelu po val_dataset)
+        results_for_report = [
+            {
+                'gt': gt_s,
+                'pred': pred_s,
+                'dist': edit_distance(gt_s, pred_s),
+                'uncertain': len(model.get_uncertainty_zones(
+                    logit_cpu,
+                    margin_threshold=OPT_MARGIN,
+                    conf_threshold=OPT_CONF,
+                    temperature=OPT_T,
+                )) > 0,
+            }
+            for gt_s, pred_s, logit_cpu in eval_records
+        ]
+        del eval_records
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         tqdm.write(f"[{now()}] Analiza pomyłek i eksport wycinków dla CapsNet.")
         
         # W samym eksporcie opieramy się tylko na faktycznym kształcie pikseli dla CapsNeta
-        export_error_crops_for_capsnet(model, export_loader, DEVICE, encoder, CAPSNET_DATA_DIR, OPT_MARGIN, OPT_CONF, OPT_T)
+        from Data.CapsNetCropsExport import export_error_crops_for_capsnet
+
+        """ Przekazujemy wycinki, które model uznał za niepewne, wraz z ich etykietami i pewnościami. CapsNet będzie trenowany na tych
+            wycinkach, aby nauczyć się rozpoznawać trudne przypadki i poprawiać ogólną dokładność modelu. """
+        seg_agent = CognitiveSegmentationAgent()
+        export_error_crops_for_capsnet(
+            model,
+            export_loader,
+            DEVICE,
+            encoder,
+            CAPSNET_DATA_DIR,
+            opt_margin=OPT_MARGIN,
+            opt_conf=OPT_CONF,
+            opt_t=OPT_T,
+            iam_mean=IAM_MEAN,
+            iam_std=IAM_STD,
+            get_preds=get_preds,
+            edit_distance=edit_distance,
+            save_ctc_slice=_save_ctc_slice,
+            seg_agent=seg_agent,
+            target_pure_total=10**9,
+        )
 
         # Zwalnianie starego loadera i czyszczenie pamięci
-        del export_loader
         gc.collect()
         
-        # Bezpieczna re-inicjalizacja w głównym wątku, aby uniknąć zakleszczenia HDF5
+        # Bezpieczna reinicjalizacja w głównym wątku, aby uniknąć zakleszczenia HDF5
         export_loader = DataLoader(
             val_dataset, 
             batch_size=1, 
@@ -4903,5 +3273,9 @@ if __name__ == "__main__":
         # I zamykamy TensorBoard i MLFLOW, jeśli były używane
         writer.close()
         if HAS_MLFLOW:
-            mlflow.end_run()
+            try:
+                if mlflow.active_run() is not None:
+                    mlflow.end_run()
+            except (MlflowException, OSError, ValueError, RuntimeError) as e:
+                tqdm.write(f"[{now()}] Nie udało się zamknąć runu MLflow ({type(e).__name__}: {e}).")
         tqdm.write(f"[{now()}] Wszystkie raporty, zbiory danych i checkpointy CRNN zostały pomyślnie wygenerowane.")

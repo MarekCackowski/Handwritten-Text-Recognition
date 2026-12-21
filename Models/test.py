@@ -426,7 +426,7 @@ def get_full_htr_char_list():
 # GŁÓWNY SKRYPT DETEKTYWISTYCZNY
 # =========================================================
 if __name__ == "__main__":
-    print("\n[DEBUG] Rozpoczynam szybkie przewijanie zbioru walidacyjnego do kroku 2340...")
+    tqdm.write('\n[DEBUG] Rozpoczynam szybkie przewijanie zbioru walidacyjnego do kroku 2340...')
 
     DATA_ROOT = "/home/marek/OCR/HandwrittenTextRecognition/Data"
     debug_dir = "/home/marek/OCR/HandwrittenTextRecognition/output_data/debug_batch_2340"
@@ -470,21 +470,21 @@ if __name__ == "__main__":
     )
 
     total_batches = len(val_loader)
-    print(f"Całkowita liczba paczek w val_loader to: {total_batches}")
+    tqdm.write(f'Całkowita liczba paczek w val_loader to: {total_batches}')
 
     if total_batches <= 2341:
-        print(f"\n[BŁĄD FATALNY] Twój zbiór walidacyjny ma tylko {total_batches} paczek!")
-        print("Nie mogę sprawdzić batcha 2340.")
+        tqdm.write(f'\n[BŁĄD FATALNY] Twój zbiór walidacyjny ma tylko {total_batches} paczek!')
+        tqdm.write('Nie mogę sprawdzić batcha 2340.')
         sys.exit(1)
 
     for i, batch in enumerate(val_loader):
         if i % 500 == 0:
-            print(f"Przewinięto {i} paczek...")
+            tqdm.write(f'Przewinięto {i} paczek...')
             
         if i == 2341:
-            print(f"\n[!!!] BATCH 2340 ZNALEZIONY [!!!]")
+            tqdm.write(f'\n[!!!] BATCH 2340 ZNALEZIONY [!!!]')
             if batch is None:
-                print("Batch 2340 zwrócił 'None' (pusta paczka).")
+                tqdm.write("Batch 2340 zwrócił 'None' (pusta paczka).")
             else:
                 try:
                     images = batch[0]
@@ -496,11 +496,11 @@ if __name__ == "__main__":
                         for idx, text in enumerate(text_labels):
                             f.write(f"Zdjecie nr {idx}: '{text}'\n")
                             
-                    print(f"SUKCES! Zapisano zdjęcia i etykiety do: {debug_dir}")
-                    print(f"Podgląd etykiet w terminalu: {text_labels}")
+                    tqdm.write(f'SUKCES! Zapisano zdjęcia i etykiety do: {debug_dir}')
+                    tqdm.write(f'Podgląd etykiet w terminalu: {text_labels}')
                     
                 except Exception as e:
-                    print(f"Błąd krytyczny przy próbie zapisu batcha 2340: {e}")
+                    tqdm.write(f'Błąd krytyczny przy próbie zapisu batcha 2340: {e}')
             
-            print("\nTest zakończony.")
+            tqdm.write('\nTest zakończony.')
             sys.exit(0)

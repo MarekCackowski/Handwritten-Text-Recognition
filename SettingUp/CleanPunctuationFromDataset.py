@@ -11,7 +11,7 @@ PATTERN = re.compile(r"^(#D|#C|#A|#S|#L|#U|#H)_\d+$")
 def cleanup_specific_punctuation(root_dir):
     files_to_delete = []
 
-    print(f"[{time.strftime('%H:%M:%S')}] Skanowanie katalogów w poszukiwaniu: #D, #C, #A, #S, #L, #Unie.")
+    tqdm.write(f"[{time.strftime('%H:%M:%S')}] Skanowanie katalogów w poszukiwaniu: #D, #C, #A, #S, #L, #Unie.")
 
     # Przeszukiwanie rekurencyjne (os.walk)
     for root, _, files in os.walk(root_dir):
@@ -24,14 +24,14 @@ def cleanup_specific_punctuation(root_dir):
                 files_to_delete.append(full_path)
 
     if not files_to_delete:
-        print("Nie znaleziono plików pasujących do tych konkretnych wzorców.")
+        tqdm.write('Nie znaleziono plików pasujących do tych konkretnych wzorców.')
         return
 
-    print(f"\nZnaleziono {len(files_to_delete)} plików do usunięcia.")
+    tqdm.write(f'\nZnaleziono {len(files_to_delete)} plików do usunięcia.')
 
     # Podgląd dla pewności
     for path in files_to_deleteTA:
-        print(f" - Do usunięcia: {os.path.basename(path)}")
+        tqdm.write(f' - Do usunięcia: {os.path.basename(path)}')
 
     confirm = input("\nCzy na pewno chcesz USUNĄĆ te pliki na stałe? (tak/nie): ").lower()
 
@@ -40,10 +40,10 @@ def cleanup_specific_punctuation(root_dir):
             try:
                 os.remove(path)
             except Exception as e:
-                print(f"Błąd przy usuwaniu {path}: {e}")
-        print(f"\nOperacja zakończona. Usunięto {len(files_to_delete)} plików.")
+                tqdm.write(f'Błąd przy usuwaniu {path}: {e}')
+        tqdm.write(f'\nOperacja zakończona. Usunięto {len(files_to_delete)} plików.')
     else:
-        print("Operacja anulowana.")
+        tqdm.write('Operacja anulowana.')
 
 
 if __name__ == "__main__":

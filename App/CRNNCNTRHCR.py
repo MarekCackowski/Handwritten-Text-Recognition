@@ -1,3 +1,4 @@
+from tqdm import tqdm
 import os
 import time
 import json
@@ -61,59 +62,60 @@ CONFIG_FILE = USER_HOME / ".htr_workspace_config"
 
 
 def get_base_directory():
-    """ Pobiera folder roboczy z profilu użytkownika lub pyta o nowy. """
-    # Obsługa Dockera
+    """Pobiera folder roboczy z środowiska, pliku konfiguracyjnego lub bezpiecznego fallbacku bez wymuszania GUI."""
     if os.path.exists('/.dockerenv'):
-        return Path("/app/data")
+        return Path(os.getenv("BASE_DIR", "/app/Data"))
 
-    # Próba odczytu zapisanego folderu
+    env_data_dir = os.getenv("HTR_DATA_DIR")
+    if env_data_dir and os.path.exists(env_data_dir):
+        return Path(env_data_dir)
+
     if CONFIG_FILE.exists():
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 content = f.read().strip()
                 if not content:
                     raise ValueError("Plik konfiguracyjny jest pusty.")
-
                 saved_path = Path(content)
-
                 if saved_path.exists():
                     return saved_path
-                else:
-                    print(f"[{now()}] Ostrzeżenie: Folder {saved_path} już nie istnieje.")
+                tqdm.write(f'[{now()}] Ostrzeżenie: Folder {saved_path} już nie istnieje.')
+        except (PermissionError, UnicodeDecodeError, ValueError, OSError) as e:
+            tqdm.write(f'[{now()}] Błąd odczytu konfiguracji {CONFIG_FILE}: {e}')
 
-        except PermissionError:
-            print(f"[{now()}] Błąd: Brak uprawnień do odczytu pliku {CONFIG_FILE}.")
-        except UnicodeDecodeError:
-            print(f"[{now()}] Błąd: Nieprawidłowe kodowanie pliku konfiguracyjnego.")
-        except ValueError as ve:
-            print(f"[{now()}] Informacja: {ve}")
-        except Exception as e:
-            # Dla nieprzewidzianych błędów
-            print(f"[{now()}] Nieoczekiwany błąd podczas ładowania konfiguracji: {e}")
-
-    # Jeśli brak konfiguracji - uruchamiamy okno wyboru
-    root = Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-
-    current_user = getpass.getuser()
-    print(f"Witaj, {current_user}! Wybierz folder dla swoich projektów HTR.")
-    selected_path = filedialog.askdirectory(title=f"Wybierz folder roboczy dla: {current_user}")
-
-    if selected_path:
-        base_dir = Path(selected_path)
-        # Zapisujemy wybór w profilu użytkownika
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            f.write(str(base_dir))
-        root.destroy()
-        return base_dir
-    else:
-        # Tworzymy folder wewnątrz dokumentów użytkownika
+    is_headless = (
+        Tk is None
+        or filedialog is None
+        or (os.name != "nt" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"))
+    )
+    if is_headless:
+        cwd = Path.cwd()
+        if (cwd / "Models").exists() or (cwd / "Data").exists():
+            return cwd
         fallback = USER_HOME / "Documents" / "HTR_Projects"
         fallback.mkdir(parents=True, exist_ok=True)
-        print(f"Nie wybrano folderu. Używam domyślnego: {fallback}")
-        root.destroy()
         return fallback
+
+    try:
+        root = Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        current_user = getpass.getuser()
+        tqdm.write(f'Witaj, {current_user}! Wybierz folder dla swoich projektów HTR.')
+        selected_path = filedialog.askdirectory(title=f"Wybierz folder roboczy dla: {current_user}")
+        root.destroy()
+        if selected_path:
+            base_dir = Path(selected_path)
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                f.write(str(base_dir))
+            return base_dir
+    except Exception as e:
+        tqdm.write(f'[{now()}] Pominięto okno wyboru katalogu ({e}).')
+
+    fallback = USER_HOME / "Documents" / "HTR_Projects"
+    fallback.mkdir(parents=True, exist_ok=True)
+    tqdm.write(f'Używam domyślnego folderu roboczego: {fallback}')
+    return fallback
 
 
 # Ścieżki
@@ -140,8 +142,8 @@ folders = [
 for folder in folders:
     folder.mkdir(parents=True, exist_ok=True)
 
-print(f"[{time.strftime('%H:%M:%S')}] Zalogowano: {getpass.getuser()}")
-print(f"[{time.strftime('%H:%M:%S')}] Folder roboczy: {BASE_DIR}")
+tqdm.write(f"[{time.strftime('%H:%M:%S')}] Zalogowano: {getpass.getuser()}")
+tqdm.write(f"[{time.strftime('%H:%M:%S')}] Folder roboczy: {BASE_DIR}")
 
 
 class ConfusionMatrixLoader:
@@ -159,6 +161,7 @@ class ConfusionMatrixLoader:
             true_char = encoder.decode(i)
             confusion_map[true_char] = {encoder.decode(idx) for idx in top_indices if row[idx] > 0}
         return confusion_map
+
 
 class GeometryCorrector:
     def __init__(self, threshold_value=127):
@@ -397,7 +400,7 @@ class DubiousRegionSelector:
         # Grupowanie i przekazanie do CapsNet
         if steps > 0:
             routed_percentage = (len(candidates) / steps) * 100
-            print(f"Przekazano {len(candidates)}/{steps} znaków ({routed_percentage:.1f}%) do CapsNet.")
+            tqdm.write(f'Przekazano {len(candidates)}/{steps} znaków ({routed_percentage:.1f}%) do CapsNet.')
 
         return self._group_candidates(candidates), mc_mean_probs
 
@@ -696,32 +699,49 @@ class CascadeRefinementNetwork:
         return (crop_norm - mean) / std
 
     def refine_logits(self, crnn_probs, image_tensor, crnn_text=None, context_map=None, force_intensive=False, return_heatmap=False):
-        # Wstępne dekodowanie do ścieżki audytu UI
+        # Wstępne dekodowanie CRNN do podglądu i audytu
         probs_cpu = torch.softmax(crnn_probs, dim=-1)
         top_p, top_idx = torch.max(probs_cpu, dim=-1)
         crnn_decoded_chars = [self.encoder.idx_to_char.get(idx.item(), '') for idx in top_idx]
 
+        # Wybór niepewnych grup znaków na bazie CRNN / MC Dropout
         groups, mc_mean_probs = self.selector.select_crop_groups(
             crnn_probs,
             image_tensor,
             model_ref=self.encoder.model,
-            intensive=force_intensive  # Używamy przekazanej flagi
+            intensive=force_intensive
         )
 
         heatmap_data = None
-        audit_trail = []  # Ścieżka audytu pod hover-tooltips w UI
+        audit_trail = []
+        # Liczniki wpływu CapsNet dla metryk i podglądu w UI
+        caps_routed_count = 0
+        caps_changed_count = 0
+        caps_forced_lc_count = 0
 
+        # Brak niepewnych grup — pomijamy CapsNet
         if not groups:
             default_str = "".join(crnn_decoded_chars)
             audit_trail.append({
                 "crnn result:": f"CRNN: {default_str}",
-                "crnn+capsnet result:": "CapsNet: Skipped",
-                "final result:": f"Final: {default_str}"
+                "crnn+capsnet result:": "CapsNet: Skipped (routed_to_capsnet=False)",
+                "final result:": f"Final: {default_str}",
+                "routed_to_capsnet": False,
+                "uncertainty_source": "none",
+                "changed_by_capsnet": False,
+                "forced_lc": False,
             })
-            return (crnn_probs, heatmap_data, audit_trail) if return_heatmap else crnn_probs
+            stats = {
+                "routed_to_capsnet": False,
+                "caps_routed_count": 0,
+                "caps_changed_count": 0,
+                "caps_forced_lc_count": 0,
+            }
+            return (crnn_probs, heatmap_data, audit_trail, stats) if return_heatmap else crnn_probs
 
         img_width = image_tensor.shape[3]
-        batch_tensors, batch_contexts, batch_metadata = [], [], []
+        # Przechowujemy też surowe wycinki, aby przekazać właściwy crop do gating_agent
+        batch_tensors, batch_contexts, batch_metadata, batch_raw_crops = [], [], [], []
         offsets = [-4, 0, 4]
 
         for g_idx, g in enumerate(groups):
@@ -729,82 +749,106 @@ class CascadeRefinementNetwork:
             min_margin = float('inf')
             max_uncertainty = -1.0
             best_gap = -1
-            
-            # Jeśli mamy dane o niepewności (MC Dropout), używamy ich do wyboru timestampu
+
+            # Wybieramy najbardziej niepewny krok czasowy w grupie
             for cand in g:
                 t = cand['timestep']
                 u_val = cand.get('uncertainty_val', 0.0)
-                
+
                 vals, _ = torch.topk(crnn_probs[t], k=2)
                 margin = (vals[0] - vals[1]).item()
-                
+
                 if u_val > max_uncertainty + 0.001:
                     max_uncertainty, min_margin, best_t_idx, best_gap = u_val, margin, t, cand.get('closest_gap', -1)
                 elif abs(u_val - max_uncertainty) < 0.001 and margin < min_margin:
                     min_margin, best_t_idx, best_gap = margin, t, cand.get('closest_gap', -1)
 
-            if best_t_idx == -1: continue
+            if best_t_idx == -1:
+                continue
 
             _, top_idxs = torch.topk(crnn_probs[best_t_idx], k=1)
             crnn_char = self.encoder.idx_to_char.get(top_idxs[0].item(), '')
-            if crnn_char not in self.allowed_chars: continue
+            if crnn_char not in self.allowed_chars:
+                continue
 
-            # Bramka decyzyjna, pobieramy maksymalną pewność i entropię dla tego kroku czasowego
             sub_probs = probs_cpu[best_t_idx].detach().cpu().numpy()
             max_conf = float(np.max(sub_probs))
             entropy = float(-np.sum(sub_probs * np.log(sub_probs + 1e-10)))
-            
+
             base_x1, base_x2 = min(c['x1'] for c in g), max(c['x2'] for c in g)
             curr_w = (base_x2 - base_x1)
             h_c, w_c = image_tensor.shape[-2], curr_w
             aspect_ratio = w_c / float(h_c + 1e-5)
             is_shapely_deformed = aspect_ratio > 1.5 or aspect_ratio < 0.35
 
-            # Jeśli CRNN jest pewny, entropia niska, a geometria w normie to pomijamy CapsNet
-            needs_capsnet = (max_conf < 0.82 or entropy > 0.45 or is_shapely_deformed or max_uncertainty > 0.005)
-            
+            # Rozdzielamy niepewność z MC Dropout CRNN od niskiej pewności / geometrii CRNN
+            crnn_low_conf = max_conf < 0.82 or entropy > 0.45 or is_shapely_deformed
+            crnn_mc_uncertain = max_uncertainty > 0.005
+            needs_capsnet = crnn_low_conf or crnn_mc_uncertain
+
+            uncertainty_source = (
+                "crnn_mc_dropout_and_low_conf" if (crnn_mc_uncertain and crnn_low_conf)
+                else ("crnn_mc_dropout" if crnn_mc_uncertain
+                else ("crnn_low_conf_or_geometry" if crnn_low_conf else "none"))
+            )
+
             crnn_result_str = f"CRNN: '{crnn_char}' (conf: {max_conf:.2f})"
             if not needs_capsnet:
+                # CRNN wystarczająco pewny — pomijamy CapsNet dla tej grupy
                 audit_trail.append({
                     "char_index": best_t_idx,
                     "crnn result:": crnn_result_str,
                     "crnn+capsnet result:": "CapsNet: Skipped (High Confidence)",
-                    "final result:": f"Final: '{crnn_char}'"
+                    "final result:": f"Final: '{crnn_char}'",
+                    "routed_to_capsnet": False,
+                    "uncertainty_source": uncertainty_source,
+                    "changed_by_capsnet": False,
+                    "forced_lc": False,
                 })
-                continue  # Pomijamy dodawanie do batcha CapsNetu
+                continue
 
             current_context_vec = None
             if context_map is not None:
                 safe_t = min(max(0, best_t_idx), context_map.size(0) - 1)
                 current_context_vec = context_map[safe_t]
 
+            # Generujemy warianty przesunięć w poziomie wokół wybranej grupy
             for offset in offsets:
                 curr_x1, curr_x2 = max(0, base_x1 + offset), min(img_width, base_x2 + offset)
-                if curr_x2 - curr_x1 < 4: continue
+                if curr_x2 - curr_x1 < 4:
+                    continue
                 crop = image_tensor[:, :, :, curr_x1:curr_x2]
-                
-                # Używamy agenta morfologii do preprocessingu/weryfikacji wycinka
                 processed_crop = self._preprocess_crop_gpu(crop)
-                
-                batch_tensors.append(processed_crop)
 
+                batch_tensors.append(processed_crop)
+                batch_raw_crops.append(crop)
                 batch_contexts.append(
-                    current_context_vec if current_context_vec is not None else torch.zeros(1024).to(self.device))
+                    current_context_vec if current_context_vec is not None else torch.zeros(1024).to(self.device)
+                )
                 batch_metadata.append({
-                    'group_idx': g_idx, 
-                    'timestep': best_t_idx, 
+                    'group_idx': g_idx,
+                    'timestep': best_t_idx,
                     'uncertainty_val': max_uncertainty,
+                    'uncertainty_source': uncertainty_source,
                     'center_x': best_gap,
                     'x1': curr_x1,
                     'x2': curr_x2
                 })
 
+        # Brak poprawnych wycinków po filtracji szerokości
         if not batch_tensors:
-            return (crnn_probs, heatmap_data, audit_trail) if return_heatmap else crnn_probs
+            stats = {
+                "routed_to_capsnet": False,
+                "caps_routed_count": 0,
+                "caps_changed_count": 0,
+                "caps_forced_lc_count": 0,
+            }
+            return (crnn_probs, heatmap_data, audit_trail, stats) if return_heatmap else crnn_probs
 
         full_batch = torch.cat(batch_tensors, dim=0)
         full_contexts = torch.stack(batch_contexts)
 
+        # Opinia i maska niepewności CRNN przekazywana do CapsNet
         crnn_opinions = []
         for meta in batch_metadata:
             t = meta['timestep']
@@ -821,12 +865,13 @@ class CascadeRefinementNetwork:
                 p_max = torch.max(mc_mean_probs[t]).item()
             else:
                 p_max = torch.max(torch.softmax(crnn_probs[t], dim=-1)).item()
-            
+
             normalized_u = min(1.0, meta['uncertainty_val'] / 0.01)
             crnn_max_probs.append(max(1.0 - p_max, normalized_u))
-        
+
         confidence_mask = torch.tensor(crnn_max_probs).to(self.device)
 
+        # Relatywne granice znaku wewnątrz wycinka
         batch_boundaries = []
         for meta in batch_metadata:
             cx, x1, x2 = meta['center_x'], meta['x1'], meta['x2']
@@ -838,9 +883,10 @@ class CascadeRefinementNetwork:
                 rel_s = max(0.0, (cx - x1 - char_half_width) / (crop_w + 1e-6))
                 rel_e = min(1.0, (cx - x1 + char_half_width) / (crop_w + 1e-6))
                 batch_boundaries.append(torch.tensor([0.0, rel_s, rel_e]))
-        
+
         full_boundaries = torch.stack(batch_boundaries).to(self.device)
 
+        # Inferencja CapsNet dla przygotowanego wsadu
         self.capsnet.eval()
         with torch.no_grad():
             caps_output = self.capsnet(
@@ -856,49 +902,90 @@ class CascadeRefinementNetwork:
 
             batch_confs, batch_preds = torch.max(caps_probs, dim=1)
 
+        # Wybieramy najlepszą predykcję CapsNet dla każdej grupy
         results_by_group = {}
         for i, meta in enumerate(batch_metadata):
             conf, pred_idx, g_idx = batch_confs[i].item(), batch_preds[i].item(), meta['group_idx']
             if g_idx not in results_by_group or conf > results_by_group[g_idx][0]:
-                results_by_group[g_idx] = (conf, self.capsnet_mapping.get(pred_idx, '?'), meta)
+                results_by_group[g_idx] = (conf, self.capsnet_mapping.get(pred_idx, '?'), meta, batch_raw_crops[i])
 
-        for g_idx, (best_caps_conf, best_caps_char, meta) in results_by_group.items():
+        for g_idx, (best_caps_conf, best_caps_char, meta, group_crop) in results_by_group.items():
             t_idx = meta['timestep']
             sub_probs = probs_cpu[t_idx].detach().cpu().numpy()
             sub_crnn_char = self.encoder.idx_to_char.get(np.argmax(sub_probs), '')
             crnn_result_str = f"CRNN: '{sub_crnn_char}'"
-            
-            # Weryfikacja przez istniejącego agenta gatingowego
+
             crnn_step_probs = torch.exp(crnn_probs[t_idx])
-            gating_decision = self.gating_agent.route_and_predict(crnn_step_probs, full_batch[0], is_user_crop=True)
-            
-            final_char = gating_decision['final_char'] if gating_decision['routed_to_capsnet'] else best_caps_char
-            final_conf = gating_decision['confidence']
+            # Przekazujemy wycinek odpowiadający danej grupie zamiast full_batch[0]
+            gating_decision = self.gating_agent.route_and_predict(crnn_step_probs, group_crop, is_user_crop=True)
+            routed_to_capsnet = bool(gating_decision.get('routed_to_capsnet', False))
+            if routed_to_capsnet:
+                caps_routed_count += 1
 
-            capsnet_result_str = f"CapsNet+TTA: '{final_char}' (cert: {final_conf:.2f})"
+            final_char = gating_decision['final_char'] if routed_to_capsnet else best_caps_char
+            final_conf = float(gating_decision.get('confidence', best_caps_conf))
+            caps_certainty = float(gating_decision.get('capsnet_certainty', best_caps_conf))
+            # Wykrywamy rozjazd CapsNet względem CRNN oraz niską pewność CapsNet
+            caps_conflict = routed_to_capsnet and (final_char != sub_crnn_char)
+            caps_low_cert = routed_to_capsnet and (caps_certainty < 0.65 or final_conf < 0.65)
 
+            base_source = meta.get('uncertainty_source', 'crnn_low_conf_or_geometry')
+            if caps_conflict and caps_low_cert:
+                uncertainty_source = f"{base_source}+capsnet_low_certainty_and_conflict"
+            elif caps_conflict:
+                uncertainty_source = f"{base_source}+capsnet_conflict_with_crnn"
+            elif caps_low_cert:
+                uncertainty_source = f"{base_source}+capsnet_low_certainty"
+            else:
+                uncertainty_source = base_source
+
+            capsnet_result_str = f"CapsNet+TTA: '{final_char}' (cert: {final_conf:.2f}, routed={routed_to_capsnet})"
+
+            changed_by_capsnet = False
+            forced_lc = False
+
+            # Aktualizacja logitów CRNN na podstawie pewności CapsNet
             if final_conf < 0.65:
                 crnn_probs[t_idx, :] = 0.0
                 if hasattr(self, 'lc_idx'):
                     crnn_probs[t_idx, self.lc_idx] = 10.0
                 final_char = "~"
+                forced_lc = True
+                caps_forced_lc_count += 1
+                if sub_crnn_char != "~":
+                    changed_by_capsnet = True
+                    caps_changed_count += 1
             elif final_conf > 0.85:
                 target_idx = self.encoder.char_to_idx.get(final_char)
                 if target_idx:
                     crnn_probs[t_idx, :] *= 0.1
                     crnn_probs[t_idx, target_idx] = 20.0
+                if final_char != sub_crnn_char:
+                    changed_by_capsnet = True
+                    caps_changed_count += 1
             else:
                 final_char = sub_crnn_char
 
+            # Zapis wpisu audytowego dla podglądu w UI
             audit_trail.append({
                 "char_index": t_idx,
                 "crnn result:": crnn_result_str,
                 "crnn+capsnet result:": capsnet_result_str,
-                "final result:": f"Final: '{final_char}'"
+                "final result:": f"Final: '{final_char}'",
+                "routed_to_capsnet": routed_to_capsnet,
+                "uncertainty_source": uncertainty_source,
+                "changed_by_capsnet": changed_by_capsnet,
+                "forced_lc": forced_lc,
             })
 
-        return (crnn_probs, heatmap_data, audit_trail) if return_heatmap else crnn_probs
-
+        stats = {
+            "routed_to_capsnet": caps_routed_count > 0,
+            "caps_routed_count": caps_routed_count,
+            "caps_changed_count": caps_changed_count,
+            "caps_forced_lc_count": caps_forced_lc_count,
+        }
+        return (crnn_probs, heatmap_data, audit_trail, stats) if return_heatmap else crnn_probs
+    
     def get_global_features(self):
         """ Zwraca zagregowany wektor cech wizualnych z CapsNetu dla ostatniego batcha. """
         # Zakładamy, że CapsNet zwraca cechy przed klasyfikacją (np. z warstwy ukrytej)
@@ -939,9 +1026,9 @@ class PersistentAuthorMemory:
             try:
                 with open(self.db_path, 'r', encoding='utf-8') as f:
                     self.word_map = json.load(f)
-                print(f"Załadowano {len(self.word_map)} trwałych poprawek dla: {self.author_id}")
+                tqdm.write(f'Załadowano {len(self.word_map)} trwałych poprawek dla: {self.author_id}')
             except Exception as e:
-                print(f"Błąd ładowania bazy: {e}")
+                tqdm.write(f'Błąd ładowania bazy: {e}')
 
     def update(self, noisy_word, corrected_word):
         # Usuwamy tagi przed zapisem, aby klucze były czyste
@@ -1204,7 +1291,7 @@ class PageToLineSegmentor:
 class CRNNInferencePipeline:
     """ Główny koordynator procesu inferencji HTR. Klasa zarządza pełnym potokiem przetwarzania: od surowego skanu strony,
         przez segmentację i wieloetapowe rozpoznawanie, aż po interaktywną korektę. """
-    def __init__(self, crnn_model, char_list, device, transformer_path=None, verbose=True):
+    def __init__(self, crnn_model, char_list, device, transformer_path=None, verbose=True, caps_weights_path=None, al_manager=None):
         # Parametry sprzętowe i modele
         self.device = device
         self.use_fp16 = False
@@ -1218,15 +1305,33 @@ class CRNNInferencePipeline:
         self.geo_corrector = GeometryCorrector()
 
         # Indeks 0 to na sztywno [blank]
-        self.char_list = ['[blank]'] + [c for c in char_list if c != '[blank]']
+        clean_chars = [c for c in char_list if c != '[blank]']
+        self.chars = clean_chars
+        self.char_list = ['[blank]'] + clean_chars
         self.idx_to_char = {i: c for i, c in enumerate(self.char_list)}
         self.char_to_idx = {v: k for k, v in self.idx_to_char.items()}
 
-        # Modele dodatkowe
-        self.capsnet = CapsNet(num_classes=80).to(device)
-        self.transformer: Optional[TransformerRefiner] = \
-            TransformerRefiner(transformer_path, device) if transformer_path else None
-        
+        # Modele dodatkowe (CapsNet + Transformer) z uwzględnieniem profili Active Learning
+        user_paths = al_manager.get_model_paths(use_onnx=False) if al_manager is not None else {}
+        resolved_caps_path = caps_weights_path or user_paths.get("caps") or CAPS_WEIGHTS
+        resolved_trans_path = transformer_path or user_paths.get("trans")
+
+        # Inicjalizacja CapsNetu
+        self.capsnet = CapsNet(num_classes=len(self.char_list)).to(device)
+        if resolved_caps_path and os.path.exists(resolved_caps_path):
+            try:
+                caps_ckpt = torch.load(resolved_caps_path, map_location=device)
+                caps_state = caps_ckpt.get("model_state", caps_ckpt) if isinstance(caps_ckpt, dict) else caps_ckpt
+                self.capsnet.load_state_dict(caps_state, strict=False)
+            except Exception as e:
+                if verbose:
+                    tqdm.write(f"[{now()}] Ostrzeżenie podczas ładowania wag CapsNet: {e}")
+        self.capsnet.eval()
+
+        self.transformer: Optional[TransformerRefiner] = (
+            TransformerRefiner(resolved_trans_path, device) if resolved_trans_path else None
+        )
+
         # Powiązanie kaskady poprawek CapsNet
         self.refiner = CascadeRefinementNetwork(
             capsnet_predictor=self.capsnet,
@@ -1236,23 +1341,32 @@ class CRNNInferencePipeline:
             matrix_path=MATRIX_FILE
         )
 
+        # Inicjalizacja tunera i augmentora dla uczenia aktywnego
         self.projector = nn.Sequential(
             nn.Linear(1024, 512),
             nn.LayerNorm(512),
             nn.GELU(),
             nn.Linear(512, 768)
         ).to(device)
-
+        trans_module = getattr(self.transformer, "model", None) if self.transformer is not None else None
+        trans_tokenizer = getattr(self.transformer, "tokenizer", None) if self.transformer is not None else None
         self.tuner = JointFeedbackFineTuner(
             crnn_model=self.model,
             caps_model=self.capsnet,
-            transformer_model=self.transformer if hasattr(self, 'transformer') else None,
+            transformer_model=trans_module,
             encoder=self,
-            device=self.device
+            device=self.device,
+            tokenizer=trans_tokenizer,
+            language="pl"
         )
+        self.augmentor = FeedbackAugmentor()
 
+        # Inicjalizacja pamięci sesyjnej i trwałej
         self.ort_session = None
-        self.onnx_path = str(CRNN_WEIGHTS).replace(".pth", "_int8.onnx")
+        if al_manager is not None:
+            self.onnx_path = al_manager.get_model_paths(use_onnx=True).get("crnn", str(CRNN_WEIGHTS).replace(".pth", "_int8.onnx"))
+        else:
+            self.onnx_path = str(CRNN_WEIGHTS).replace(".pth", "_int8.onnx")
         self.load_onnx_if_exists()
 
     def _prepare_batch(self, crops):
@@ -1289,7 +1403,7 @@ class CRNNInferencePipeline:
             try:
                 raw_img = cv.imread(full_path, cv.IMREAD_GRAYSCALE)
                 if raw_img is None:
-                    print(f"Błąd: Nie można wczytać {full_path}")
+                    tqdm.write(f'Błąd: Nie można wczytać {full_path}')
                     continue
 
                 prepro = cast(ImagePreprocessor, cast(Any, self.preprocessor))
@@ -1303,7 +1417,7 @@ class CRNNInferencePipeline:
                     'lines_img_data': lines_img_data
                 })
             except Exception as e:
-                print(f"Krytyczny błąd prefetchingu dla {full_path}: {e}")
+                tqdm.write(f'Krytyczny błąd prefetchingu dla {full_path}: {e}')
 
         # Sygnał zakończenia
         queue_obj.put(None)
@@ -1322,8 +1436,9 @@ class CRNNInferencePipeline:
         return entropy.mean().item()
 
 
-    def predict_single_word_refinement(self, logits_or_img, single_caps_img, context_map=None):
-        """ Łączy dekodowanie CTC z korekcją kaskadową CapsNet i zwraca komplet metadanych dla Workera/UI. """
+    def predict_single_word_refinement(self, logits_or_img, single_caps_img, context_map=None, prefix_context=""):
+        """ Łączy dekodowanie CTC z korekcją kaskadową CapsNet oraz ByT5 i zwraca komplet metadanych dla Workera/UI. """
+        # Wyznaczamy logity CRNN i kontekst (gdy wejściem jest obraz 3D, robimy forward na CRNN)
         if logits_or_img.dim() == 3:
             img_batch = logits_or_img.unsqueeze(0).to(self.device)
             with torch.inference_mode():
@@ -1333,20 +1448,38 @@ class CRNNInferencePipeline:
         else:
             crnn_logits = logits_or_img.clone()
 
+        # Bazowy odczyt CTC z CRNN przed korekcją kaskadową
         _, crnn_plain, crnn_confs, _ = self._decode_ctc_with_mask(crnn_logits)
         audit_trail = []
+        # Domyślne statystyki CapsNet dla pojedynczego słowa
+        caps_stats = {
+            "routed_to_capsnet": False,
+            "caps_routed_count": 0,
+            "caps_changed_count": 0,
+            "caps_forced_lc_count": 0,
+        }
 
+        # Korekta logitów przez CapsNet (jeśli refiner jest podpięty)
         if self.refiner is not None:
-            refined_logits, _, audit_trail = self.refiner.refine_logits(
+            refined_out = self.refiner.refine_logits(
                 crnn_logits,
                 single_caps_img,
                 crnn_text=crnn_plain,
                 context_map=context_map,
                 return_heatmap=True
             )
+            # Rozpakowujemy statystyki CapsNet jeśli refiner je zwrócił
+            if isinstance(refined_out, tuple):
+                refined_logits = refined_out[0]
+                audit_trail = refined_out[2] if len(refined_out) > 2 else []
+                if len(refined_out) > 3 and isinstance(refined_out[3], dict):
+                    caps_stats.update(refined_out[3])
+            else:
+                refined_logits = refined_out
         else:
             refined_logits = crnn_logits
 
+        # Maska niepewnych kroków czasowych na bazie skorygowanych logitów
         probs = func.softmax(refined_logits, dim=-1)
         max_p, _ = torch.max(probs, dim=-1)
         timestep_mask = (max_p < LOW_CONFIDENCE_CHAR_LIMIT).cpu().numpy()
@@ -1354,36 +1487,75 @@ class CRNNInferencePipeline:
         _, caps_plain, caps_confs, _ = self._decode_ctc_with_mask(refined_logits, timestep_mask=timestep_mask)
         hybrid_conf = float(np.mean(caps_confs)) if caps_confs else (float(np.mean(crnn_confs)) if crnn_confs else 0.0)
 
+        # Wygładzenie semantyczne i słownikowe przez Transformer
+        clean_caps = caps_plain.strip()
+        if self.transformer is not None and clean_caps:
+            try:
+                final_text = self.transformer.refine(clean_caps, prefix_context=prefix_context)
+            except Exception:
+                final_text = caps_plain
+        else:
+            final_text = caps_plain
+
+        # Zbieramy źródła niepewności z audytu, z fallbackiem do niskiej pewności CRNN
+        uncertainty_sources = [
+            entry.get("uncertainty_source")
+            for entry in audit_trail
+            if isinstance(entry, dict) and entry.get("uncertainty_source") not in (None, "none")
+        ]
+        primary_uncertainty_source = uncertainty_sources[0] if uncertainty_sources else (
+            "crnn_low_confidence" if any(int(m) for m in timestep_mask) else "none"
+        )
+
+        # Ujednolicamy wynik końcowy we wpisach audytu dla UI
+        for entry in audit_trail:
+            if isinstance(entry, dict):
+                entry["final result:"] = f"Final: '{final_text}'"
+
         return {
             "crnn_result": crnn_plain,
             "capsnet_result": caps_plain,
-            "final_result": caps_plain,
+            "final_result": final_text,
             "hybrid_confidence": hybrid_conf,
             "uncertainty_mask": [int(m) for m in timestep_mask],
+            "routed_to_capsnet": bool(caps_stats["routed_to_capsnet"]),
+            "caps_routed_count": int(caps_stats["caps_routed_count"]),
+            "caps_changed_count": int(caps_stats["caps_changed_count"]),
+            "caps_forced_lc_count": int(caps_stats["caps_forced_lc_count"]),
+            "uncertainty_source": primary_uncertainty_source,
+            "uncertainty_sources": uncertainty_sources,
             "audit_trail": audit_trail
         }
-    
 
-    def predict_batch(self, tensors_crnn, tensors_caps):
-        """ Główna metoda dla generatora danych. Przyjmuje listy tensorów CRNN i CapsNet. """
-        if not tensors_crnn: return []
+    def predict_batch(self, tensors_crnn, tensors_caps, prefix_context=""):
+        """ Główna metoda dla generatora danych i Workera. Przyjmuje listy tensorów CRNN i CapsNet. """
+        if not tensors_crnn:
+            return []
 
         logits = None
         context_maps = None
+        batch_size = len(tensors_crnn)
 
-        # Jeśli ONNX
         if hasattr(self, 'ort_session') and self.ort_session is not None:
             max_w = max(t.size(-1) for t in tensors_crnn)
             padded = [func.pad(t, (0, max_w - t.size(-1)), mode='constant', value=-1.0) for t in tensors_crnn]
 
             batch_np = torch.stack(padded).cpu().numpy()
-            if batch_np.ndim == 3: batch_np = np.expand_dims(batch_np, axis=1)
+            if batch_np.ndim == 3:
+                batch_np = np.expand_dims(batch_np, axis=1)
 
             ort_inputs = {self.ort_session.get_inputs()[0].name: batch_np}
             ort_outs = self.ort_session.run(None, ort_inputs)
 
             logits = torch.tensor(ort_outs[0]).to(self.device)
-            context_maps = [None] * logits.size(1)
+            if len(ort_outs) > 1 and ort_outs[1] is not None:
+                ctx_tensor = torch.tensor(ort_outs[1]).to(self.device)
+                # Ujednolicenie osi batcha: w PyTorch context_maps ma kształt [batch, time_steps, dim]
+                if ctx_tensor.dim() == 3 and ctx_tensor.size(1) == batch_size and ctx_tensor.size(0) != batch_size:
+                    ctx_tensor = ctx_tensor.permute(1, 0, 2).contiguous()
+                context_maps = ctx_tensor
+            else:
+                context_maps = [None] * batch_size
         else:
             max_w = max(t.size(-1) for t in tensors_crnn)
             padded_tensors = [func.pad(t, (0, max_w - t.size(-1)), mode='constant', value=-1.0) for t in tensors_crnn]
@@ -1393,33 +1565,45 @@ class CRNNInferencePipeline:
                 images_batch = images_batch.unsqueeze(1)
 
             use_fp16 = getattr(self, 'use_fp16', False)
-            if use_fp16: images_batch = images_batch.half()
+            if use_fp16:
+                images_batch = images_batch.half()
 
             with torch.inference_mode():
-                # PyTorch zwraca [Time, Batch, Class] oraz [Batch, Time, Channels]
                 logits, context_maps = self.model(images_batch, return_context=True)
 
-        # Wspólny refinement kaskadowy
         page_metadata = []
-        batch_size = logits.size(1)
+        time_steps, actual_batch_size, _ = logits.shape
+        _ = time_steps
+        running_context = prefix_context
 
-        for b in range(batch_size):
+        for b in range(actual_batch_size):
             current_logits = logits[:, b, :]
-            current_context = context_maps[b] if context_maps is not None else None
+            if isinstance(context_maps, list):
+                current_context = context_maps[b] if b < len(context_maps) else None
+            elif context_maps is not None and context_maps.dim() >= 2 and b < context_maps.size(0):
+                current_context = context_maps[b]
+            else:
+                current_context = None
 
             single_caps_img = tensors_caps[b].to(self.device)
             if single_caps_img.dim() == 3:
                 single_caps_img = single_caps_img.unsqueeze(0)
 
-            # Wywołanie kaskady z logiką Veto i zabezpieczonym mapowaniem kontekstu
-            meta = self.predict_single_word_refinement(current_logits, single_caps_img, current_context)
+            meta = self.predict_single_word_refinement(
+                current_logits,
+                single_caps_img,
+                current_context,
+                prefix_context=running_context
+            )
+            if meta.get("final_result"):
+                running_context = f"{running_context} {meta['final_result']}".strip()[-50:]
             page_metadata.append(meta)
 
         return page_metadata
 
-
     def predict_page_batched(self, word_crops):
-        if not word_crops: return []
+        if not word_crops:
+            return []
 
         tensors_crnn = []
         tensors_caps = []
@@ -1427,17 +1611,17 @@ class CRNNInferencePipeline:
 
         for crop, box in word_crops:
             h_c, w_c = crop.shape[:2]
-            if h_c < 2 or w_c < 2: continue  # Bardziej restrykcyjne zabezpieczenie
+            if h_c < 2 or w_c < 2:
+                continue
 
             # Przygotowanie dla CRNN
             new_w = max(16, int(w_c * (64 / h_c)))
             img_resized = cv.resize(crop, (new_w, 64), interpolation=cv.INTER_AREA)
 
-            # Przekazujemy img_resized bezpośrednio do tensora!
             t_crnn = (torch.from_numpy(img_resized).float().unsqueeze(0) / 255.0 - 0.5) / 0.5
             tensors_crnn.append(t_crnn)
 
-            # CapsNet potrzebuje odwróconej binaryzacji i poprawy grubości, więc tutaj używamy Otsu
+            # Przygotowanie dla CapsNet
             _, img_bin = cv.threshold(img_resized, 0, 255, cv.THRESH_BINARY_INV + cv.THRESH_OTSU)
             caps_ready = ImagePreprocessor.standardize_ink_thickness(img_bin, target_thickness=3)
 
@@ -1446,27 +1630,13 @@ class CRNNInferencePipeline:
 
             valid_boxes.append(box)
 
-        # Inferencja
-        raw_results = self.predict_batch(tensors_crnn, tensors_caps)
+        initial_context = getattr(self, 'last_full_line_context', "") or ""
+        raw_results = self.predict_batch(tensors_crnn, tensors_caps, prefix_context=initial_context)
 
         final_metas = []
-
-        # Tu powinna być logika zbierania słów w linie, ale jeśli GUI wysyła słowa po kolei:
-        current_line_accumulator = []
-
         for i, meta in enumerate(raw_results):
             bx, by, bw, bh = valid_boxes[i]
-            noisy_text = meta.get('final_result', '')
-
-            if self.transformer:
-                # Używamy realnego kontekstu z poprzedniej linii, jeśli jest
-                context = getattr(self, 'last_full_line_context', "") or ""
-                final_text = self.transformer.refine(noisy_text, prefix_context=context)
-            else:
-                final_text = noisy_text
-
             meta.update({
-                'final_result': final_text,
                 'box': (bx, by, bw, bh),
                 'uncertainty_rects': meta.get('uncertainty_mask', [])
             })
@@ -1474,15 +1644,24 @@ class CRNNInferencePipeline:
 
         return final_metas
 
-
     def caps_predict_helper(self, img_np, threshold=0.75):
         """ Przewidywanie jednego lub wielu znaków przez CapsNet na wspólnym wycinku. """
+        if img_np is None or img_np.size == 0:
+            return []
+
+        if img_np.ndim == 3:
+            img_np = cv.cvtColor(img_np, cv.COLOR_BGR2GRAY)
+
+        # Wymuszenie jasnego atramentu na ciemnym tle (zgodne z eMNIST i zerowym płótnem)
+        if np.mean(img_np) > 127:
+            img_np = 255 - img_np
+
         self.capsnet.eval()
         with torch.no_grad():
             h, w = img_np.shape[:2]
-            scale = 64 / max(h, w)
-            new_w, new_h = int(w * scale), int(h * scale)
-            resized = cv.resize(img_np, (new_w, new_h))
+            scale = 64.0 / max(h, w, 1)
+            new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+            resized = cv.resize(img_np, (new_w, new_h), interpolation=cv.INTER_AREA)
 
             # Centrowanie na 64x64
             canvas = np.zeros((64, 64), dtype=np.uint8)
@@ -1490,27 +1669,27 @@ class CRNNInferencePipeline:
             offset_x = (64 - new_w) // 2
             canvas[offset_y:offset_y + new_h, offset_x:offset_x + new_w] = resized
 
-            # Przygotowanie tensora
+            # Przygotowanie tensora zgodnie ze standaryzacją eMNIST
             img_t = torch.from_numpy(canvas).float().unsqueeze(0).unsqueeze(0).to(self.device)
-            img_t = (img_t / 255.0 - 0.5) / 0.5
+            img_t = (img_t / 255.0 - 0.1307) / 0.3081
 
             # Forward Pass — pobieramy normy wszystkich kapsułek
-            output = self.capsnet(img_t, num_iterations=3)
-            norms = output[0] if isinstance(output, tuple) else output
+            output = self.capsnet(img_t)
+            norms = output["norms"] if isinstance(output, dict) else (output[0] if isinstance(output, (tuple, list)) else output)
 
             # Obliczamy normę dla każdej kapsułki
-            v_mag = norms.squeeze()
+            v_mag = norms.reshape(-1)
 
             # Szukamy wszystkich kandydatów powyżej progu
-            confs, indices = torch.topk(v_mag, k=min(5, len(self.char_list)))
+            confs, indices = torch.topk(v_mag, k=min(5, v_mag.size(0)))
 
             detected = []
             for c, idx in zip(confs, indices):
                 if c > threshold:
-                    char = self.idx_to_char.get(idx.item() + 1, '?')
+                    char = self.idx_to_char.get(idx.item(), '?')
 
                     # Ignorujemy blanki i spacje
-                    if char and char != '[blank]':
+                    if char and char not in {'[blank]', ' '}:
                         detected.append({
                             'char': char,
                             'confidence': c.item()
@@ -1518,18 +1697,20 @@ class CRNNInferencePipeline:
 
             return detected
 
-
     def _perform_online_learning(self, page_data, al_manager):
         """ Trwała adaptacja wag i pamięć słownikowa autora przy użyciu Hybrid Bayesian Active Learning. """
+        trans_module = getattr(self.transformer, "model", None) if self.transformer is not None else None
+        trans_tokenizer = getattr(self.transformer, "tokenizer", None) if self.transformer is not None else None
+
         if getattr(self, 'tuner', None) is None:
             from Refinement.HybridBayesianActiveLearning import JointFeedbackFineTuner, FeedbackAugmentor
             self.tuner = JointFeedbackFineTuner(
                 crnn_model=self.model,
-                caps_model=self.refiner.capsnet if self.refiner else None,
-                transformer_model=self.transformer if hasattr(self, 'transformer') else None,
+                caps_model=self.refiner.capsnet if self.refiner else self.capsnet,
+                transformer_model=trans_module,
                 encoder=self,
                 device=self.device,
-                tokenizer=getattr(self, 'tokenizer', None),
+                tokenizer=trans_tokenizer,
                 language="pl"
             )
             self.augmentor = FeedbackAugmentor()
@@ -1554,7 +1735,7 @@ class CRNNInferencePipeline:
             prev_context = meta.get('prev_context', '')
 
             # Sprawdzamy, czy nastąpiła korekta manualna/semantyczna
-            if noisy_vision != final_correction:
+            if final_correction and noisy_vision != final_correction:
 
                 # Utrwalamy w bazie słownikowej / pamięci sesyjnej transformera
                 if self.transformer and hasattr(self.transformer, 'session_memory'):
@@ -1576,98 +1757,219 @@ class CRNNInferencePipeline:
                     learned_count += 1
                     self.unsaved_learning_steps += 1
                 except Exception as e:
-                    print(f"[{time.strftime('%H:%M:%S')}] Błąd podczas dostrajania wag w locie: {e}")
+                    tqdm.write(f"[{time.strftime('%H:%M:%S')}] Błąd podczas dostrajania wag w locie: {e}")
+
+        # Przywrócenie trybu ewaluacji po krokach fine-tuningu przed dalszą inferencją
+        self.model.eval()
+        if self.capsnet is not None:
+            self.capsnet.eval()
+        if trans_module is not None:
+            trans_module.eval()
 
         # Logika trwałego zapisu po osiągnięciu progu kroków
-        if self.unsaved_learning_steps >= save_threshold:
-            print(f"\n[{time.strftime('%H:%M:%S')}] Osiągnięto próg adaptacji ({save_threshold}). Trwa utrwalanie wag przez ActiveLearningManager.")
+        if self.unsaved_learning_steps >= save_threshold and al_manager is not None:
+            tqdm.write(f"\n[{time.strftime('%H:%M:%S')}] Osiągnięto próg adaptacji ({save_threshold}). Trwa utrwalanie wag przez ActiveLearningManager.")
             try:
                 # Zapewnienie finalizacji resztek gradientów w buforze akumulacji
                 if hasattr(self.tuner, 'finalize_session_learning'):
                     self.tuner.finalize_session_learning()
 
-                print(f"[{time.strftime('%H:%M:%S')}] AL_MANAGE: Próg osiągnięty. Synchronizacja.")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] AL_MANAGE: Próg osiągnięty. Synchronizacja.")
 
                 # Zapis spersonalizowanej kaskady (.pth, wersjonowanie, ONNX INT8 i aktualizacja 'latest')
-                success = self.tuner.save_fine_tuned_weights(al_manager)
-                
+                success = al_manager.save_optimized_cascade(
+                    crnn=self.model,
+                    caps=self.capsnet,
+                    transformer=trans_module,
+                    encoder=self
+                )
+
                 if success:
                     self.unsaved_learning_steps = 0
-                    print("SYSTEM ZAKOŃCZYŁ NAUKĘ: Wagi kaskady i modele Edge AI ONNX zostały pomyślnie zaktualizowane.")
+                    self.onnx_path = al_manager.get_model_paths(use_onnx=True).get("crnn", self.onnx_path)
+                    self.load_onnx_if_exists()
+                    tqdm.write('SYSTEM ZAKOŃCZYŁ NAUKĘ: Wagi kaskady i modele Edge AI ONNX zostały pomyślnie zaktualizowane.')
                 else:
-                    print(f"[{time.strftime('%H:%M:%S')}] Ostrzeżenie: ActiveLearningManager zgłosił problem podczas zapisu kaskady.")
+                    tqdm.write(f"[{time.strftime('%H:%M:%S')}] Ostrzeżenie: ActiveLearningManager zgłosił problem podczas zapisu kaskady.")
 
             except PermissionError as pe:
-                print(f"[{time.strftime('%H:%M:%S')}] Błąd uprawnień przy zapisie lub rotacji backupu wag: {pe}")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Błąd uprawnień przy zapisie lub rotacji backupu wag: {pe}")
             except FileNotFoundError as fnf:
-                print(f"[{time.strftime('%H:%M:%S')}] Błąd ścieżki: Brak katalogu docelowego lub pliku podczas zapisu wag: {fnf}")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Błąd ścieżki: Brak katalogu docelowego lub pliku podczas zapisu wag: {fnf}")
             except OSError as ose:
-                print(f"[{time.strftime('%H:%M:%S')}] Błąd systemu plików (np. brak miejsca na dysku lub blokada pliku): {ose}")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Błąd systemu plików (np. brak miejsca na dysku lub blokada pliku): {ose}")
             except RuntimeError as rte:
-                print(f"[{time.strftime('%H:%M:%S')}] Błąd serializacji PyTorch lub eksportu grafu ONNX: {rte}")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Błąd serializacji PyTorch lub eksportu grafu ONNX: {rte}")
             except (ValueError, TypeError) as ve:
-                print(f"[{time.strftime('%H:%M:%S')}] Błąd parametrów modelu lub tensorów podczas kwantyzacji: {ve}")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Błąd parametrów modelu lub tensorów podczas kwantyzacji: {ve}")
             except Exception as e:
-                print(f"[{time.strftime('%H:%M:%S')}] Nieoczekiwany, krytyczny błąd zapisu wag: {e}")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Nieoczekiwany, krytyczny błąd zapisu wag: {e}")
 
         if learned_count > 0:
-            print(f"Skumulowano {learned_count} nowych poprawek. Łącznie do zapisu: {self.unsaved_learning_steps}/{save_threshold}")
+            tqdm.write(f'Skumulowano {learned_count} nowych poprawek. Łącznie do zapisu: {self.unsaved_learning_steps}/{save_threshold}')
 
 
-    def export_and_quantize_to_onnx(self):
-        """ Konwertuje spersonalizowany model PyTorch do szybkiego formatu ONNX INT8. """
-        print(f"[{time.strftime('%H:%M:%S')}] Rozpoczynam optymalizację (Kwantyzacja do INT8).")
+    def export_and_quantize_to_onnx(self, output_dir: Optional[str] = None) -> dict[str, Optional[str]]:
+        """ Konwertuje spersonalizowany CRNN do ONNX INT8, CapsNet do FP16 oraz ByT5/LoRA do FP16. """
+        tqdm.write(f"[{time.strftime('%H:%M:%S')}] Rozpoczynam wspólną optymalizację (CRNN -> INT8, CapsNet -> FP16, ByT5 -> FP16).")
+
+        target_dir = output_dir if output_dir else os.path.dirname(os.path.abspath(CRNN_WEIGHTS))
+        os.makedirs(target_dir, exist_ok=True)
+
+        crnn_fp32_onnx_path = os.path.join(target_dir, "WordLevelResNetCRNN_temp_fp32.onnx")
+        crnn_int8_onnx_path = os.path.join(target_dir, "WordLevelResNetCRNN_int8.onnx")
+        caps_fp32_onnx_path = os.path.join(target_dir, "CharLevelCapsNet_temp_fp32.onnx")
+        caps_fp16_onnx_path = os.path.join(target_dir, "CharLevelCapsNet_fp16.onnx")
+        caps_fp16_pth_path = os.path.join(target_dir, "CharLevelCapsNet_fp16.pth")
+
+        exported_paths: dict[str, Optional[str]] = {
+            "crnn_int8_onnx": None,
+            "caps_fp16_onnx": None,
+            "caps_fp16_pth": None,
+            "transformer_lora_fp16": None,
+        }
 
         self.model.eval()
-        self.model.to('cpu')  # ONNX export jest najstabilniejszy na CPU
-        base_path = CRNN_WEIGHTS.replace(".pth", "")
-        fp32_onnx_path = f"{base_path}_temp_fp32.onnx"
-        int8_onnx_path = f"{base_path}_int8.onnx"
+        self.model.to("cpu")
 
-        # Przygotowanie pustego tensora wejściowego
-        dummy_input = torch.randn(1, 1, 64, 576, requires_grad=True)
-
-        # Eksport do FP32
+        # 1. Eksport i dynamiczna kwantyzacja CRNN do ONNX INT8
         try:
+            dummy_input = torch.randn(1, 1, 64, 576)
             torch.onnx.export(
                 self.model,
                 dummy_input,
-                fp32_onnx_path,
+                crnn_fp32_onnx_path,
                 export_params=True,
                 opset_version=14,
                 do_constant_folding=True,
-                input_names=['input_images'],
-                output_names=['logits', 'context_maps'],
+                input_names=["input_images"],
+                output_names=["logits", "context_maps"],
                 dynamic_axes={
-                    'input_images': {0: 'batch_size', 3: 'width'},
-                    'logits': {0: 'time_steps', 1: 'batch_size'},
-                    'context_maps': {0: 'time_steps', 1: 'batch_size'}
-                }
+                    "input_images": {0: "batch_size", 3: "width"},
+                    "logits": {0: "time_steps", 1: "batch_size"},
+                    "context_maps": {0: "time_steps", 1: "batch_size"},
+                },
             )
 
-            # Dynamiczna Kwantyzacja
             quantize_dynamic(
-                model_input=fp32_onnx_path,
-                model_output=int8_onnx_path,
-                weight_type=QuantType.QUInt8
+                model_input=crnn_fp32_onnx_path,
+                model_output=crnn_int8_onnx_path,
+                weight_type=QuantType.QUInt8,
             )
-
-            # Usuwamy plik tymczasowy FP32
-            if os.path.exists(fp32_onnx_path):
-                os.remove(fp32_onnx_path)
-
-            print(
-                f"[{time.strftime('%H:%M:%S')}] Sukces! Wygenerowano spersonalizowany, szybki model: {int8_onnx_path}")
-
-            # Aktualizacja ścieżki i przeładowanie sesji ONNX w locie
-            self.onnx_path = int8_onnx_path
+            exported_paths["crnn_int8_onnx"] = crnn_int8_onnx_path
+            self.onnx_path = crnn_int8_onnx_path
             self.load_onnx_if_exists()
-
+            tqdm.write(f"[{time.strftime('%H:%M:%S')}] Wygenerowano CRNN INT8 ONNX: {crnn_int8_onnx_path}")
         except Exception as e:
-            print(f"[{time.strftime('%H:%M:%S')}] Błąd podczas kwantyzacji: {e}")
+            tqdm.write(f"[{time.strftime('%H:%M:%S')}] Błąd podczas kwantyzacji CRNN do INT8: {e}")
         finally:
-            # Przywracamy model z powrotem na docelowe urządzenie
+            if os.path.exists(crnn_fp32_onnx_path):
+                os.remove(crnn_fp32_onnx_path)
             self.model.to(self.device)
+
+        """ Konwersja CapsNet wyłącznie do FP16, ze względu na naturze CapsNet, który podczas routingu w INT8 byłby zbyt mało precyzyjny w określaniu
+            wszystkich cech geometrycznych znaku, tracąc tym samym sens kaskadowej korekcji. Poza tym, ma być on weryfikatorem, więc INT8 całkowicie straciłby sens. """
+        if self.capsnet is not None:
+            self.capsnet.eval()
+            self.capsnet.to("cpu")
+            try:
+                caps_fp16_state = {
+                    k: (v.detach().cpu().half() if torch.is_floating_point(v) else v.detach().cpu())
+                    for k, v in self.capsnet.state_dict().items()
+                }
+                torch.save({"model_state": caps_fp16_state, "precision": "fp16"}, caps_fp16_pth_path)
+                exported_paths["caps_fp16_pth"] = caps_fp16_pth_path
+
+                try:
+                    from onnxruntime.transformers.float16 import convert_float_to_float16
+                except ImportError:
+                    convert_float_to_float16 = None
+
+                if convert_float_to_float16 is not None:
+                    class _CapsNetFP16ExportWrapper(nn.Module):
+                        def __init__(self, caps_module):
+                            super().__init__()
+                            self.caps = caps_module
+
+                        def forward(self, x, word_context, confidence, crnn_probs, boundaries):
+                            out = self.caps(
+                                x,
+                                word_context=word_context,
+                                confidence=confidence,
+                                crnn_probs=crnn_probs,
+                                boundaries=boundaries,
+                            )
+                            if isinstance(out, dict):
+                                return out["norms"]
+                            return out[0] if isinstance(out, tuple) else out
+
+                    num_cls = len(self.char_list)
+                    wrapper = _CapsNetFP16ExportWrapper(self.capsnet).eval()
+                    torch.onnx.export(
+                        wrapper,
+                        (
+                            torch.randn(1, 1, 64, 64),
+                            torch.zeros(1, 1024),
+                            torch.zeros(1),
+                            torch.zeros(1, num_cls),
+                            torch.tensor([[0.0, 0.0, 1.0]]),
+                        ),
+                        caps_fp32_onnx_path,
+                        export_params=True,
+                        opset_version=14,
+                        do_constant_folding=True,
+                        input_names=["image", "word_context", "confidence", "crnn_probs", "boundaries"],
+                        output_names=["norms"],
+                        dynamic_axes={
+                            "image": {0: "batch_size"},
+                            "word_context": {0: "batch_size"},
+                            "confidence": {0: "batch_size"},
+                            "crnn_probs": {0: "batch_size"},
+                            "boundaries": {0: "batch_size"},
+                            "norms": {0: "batch_size"},
+                        },
+                    )
+                    fp32_proto = onnx.load(caps_fp32_onnx_path)
+                    fp16_proto = convert_float_to_float16(fp32_proto, keep_io_types=True)
+                    onnx.save(fp16_proto, caps_fp16_onnx_path)
+                    exported_paths["caps_fp16_onnx"] = caps_fp16_onnx_path
+                    self.caps_onnx_path = caps_fp16_onnx_path
+
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Wygenerowano CapsNet FP16 w: {target_dir}")
+            except Exception as e:
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Ostrzeżenie podczas eksportu CapsNet do FP16: {e}")
+            finally:
+                if os.path.exists(caps_fp32_onnx_path):
+                    os.remove(caps_fp32_onnx_path)
+                self.capsnet.to(self.device)
+                if self.device.type == "cuda":
+                    self.capsnet.half()
+
+        """ Konwersja ByT5 do FP16 na GPU oraz zapis adaptera LoRA użytkownika w FP16.
+            Tutaj też tylko FP16, ponieważ Transformer operuje na poziomie pojedynczych bajtów,
+            a nadmierna kwantyzacja byłaby problematyczna dla macierzy uwagi, nadmiernie propagując błędy. """
+        if getattr(self, "transformer", None) is not None:
+            t_model = getattr(self.transformer, "model", None)
+            if t_model is not None:
+                t_model.eval()
+                try:
+                    t_model.half()
+                    if hasattr(t_model, "save_pretrained") and getattr(t_model, "peft_config", None):
+                        lora_fp16_dir = os.path.join(target_dir, "byt5_lora_fp16")
+                        os.makedirs(lora_fp16_dir, exist_ok=True)
+                        t_model.save_pretrained(lora_fp16_dir)
+                        exported_paths["transformer_lora_fp16"] = lora_fp16_dir
+                        tqdm.write(f"[{time.strftime('%H:%M:%S')}] Wygenerowano adapter ByT5 LoRA FP16: {lora_fp16_dir}")
+                    else:
+                        tqdm.write(f"[{time.strftime('%H:%M:%S')}] Przełączono bazowy ByT5 na FP16 (brak adaptera LoRA do zapisu per profil).")
+                except Exception as e:
+                    tqdm.write(f"[{time.strftime('%H:%M:%S')}] Ostrzeżenie podczas optymalizacji ByT5 do FP16: {e}")
+                finally:
+                    if self.device.type != "cuda":
+                        t_model.float()
+                    t_model.eval()
+
+        return exported_paths
 
 
     @staticmethod
@@ -1713,141 +2015,222 @@ class CRNNInferencePipeline:
 
 
     def predict_automatic(self, package, prefix_context=""):
-        """ Tryb wsadowy: Segmentacja wiersza na pojedyncze słowa przed inferencją. 
-            Zintegrowany z pełną ścieżką audytu dla interfejsu użytkownika. """
+        """ Tryb wsadowy: Segmentacja wiersza na pojedyncze słowa przed inferencją.
+            Zintegrowany z pełną ścieżką audytu i metrykami CapsNet dla interfejsu użytkownika. """
         current_img = package['processed_page']
         current_crops = []
         current_metas = []
 
-        # Kontekst przechodzi przez wszystkie słowa na stronie (semantyczna ciągłość)
+        # Kroczący kontekst językowy między słowami na stronie
         current_full_context = prefix_context
+        # Agregaty metryk CapsNet na poziomie całej strony
+        total_routed_words = 0
+        total_caps_changes = 0
+        total_caps_forced_lc = 0
 
         for line_img in package['lines_img_data']:
-            if line_img is None or line_img.size == 0: continue
-            
-            # Segmentacja linii na słowa
+            if line_img is None or line_img.size == 0:
+                continue
+
+            # Segmentacja linii na pojedyncze słowa
             word_crops_info = self.segmentor.extract_atomic_crops(line_img)
-            
+
             for word_img, (bx, by, bw, bh) in word_crops_info:
-                # Inferencja wizualna (CRNN + CapsNet)
                 img_t = self._prepare_single_tensor(word_img)
 
-                # Wywołujemy kaskadę wizyjną (zwraca słownik z wynikami i ścieżką audytu)
-                meta = self.predict_single_word_refinement(img_t[0], img_t)
-                
-                # Używamy surowego wyniku wizji, aby Transformer mógł go poprawić w kontekście poprzednich słów
-                raw_word_text = meta.get('capsnet_result', '').strip()
-                
-                if self.transformer and raw_word_text:
-                    # Transformer poprawia wynik w oparciu o poprzednie słowo (kontekst)
-                    final_text = self.transformer.refine(raw_word_text, prefix_context=current_full_context)
-                    
-                    # Zapisujemy finalny wynik
-                    meta['final_result'] = final_text
-                    
-                    # Aktualizujemy kontekst (bierzemy końcówkę ostatniego poprawionego słowa)
-                    current_full_context = final_text[-50:] 
-                else:
-                    # Fallback, jeśli brak transformera
-                    meta['final_result'] = raw_word_text
-                    current_full_context = raw_word_text[-50:]
+                # Pełna kaskada (CRNN + CapsNet + Transformer) dla słowa
+                meta = self.predict_single_word_refinement(
+                    img_t[0],
+                    img_t,
+                    prefix_context=current_full_context
+                )
 
-                # Bezpieczne wyciągnięcie lub złożenie ścieżki audytu dla interfejsu (UI)
-                audit_trail = meta.get('audit_trail', [
+                raw_word_text = meta.get('capsnet_result', '').strip()
+
+                # Aktualizacja tekstu końcowego i kontekstu dla kolejnych słów
+                if self.transformer and raw_word_text:
+                    final_text = meta.get('final_result', raw_word_text).strip() or raw_word_text
+                    meta['final_result'] = final_text
+                    current_full_context = f"{current_full_context} {final_text}".strip()[-50:]
+                else:
+                    meta['final_result'] = raw_word_text
+                    if raw_word_text:
+                        current_full_context = f"{current_full_context} {raw_word_text}".strip()[-50:]
+
+                # Kumulujemy statystyki CapsNet dla całej strony
+                routed_flag = bool(meta.get('routed_to_capsnet', False))
+                changed_cnt = int(meta.get('caps_changed_count', 0))
+                forced_lc_cnt = int(meta.get('caps_forced_lc_count', 0))
+                if routed_flag:
+                    total_routed_words += 1
+                total_caps_changes += changed_cnt
+                total_caps_forced_lc += forced_lc_cnt
+
+                # Fallback ścieżki audytu, gdy refiner nie zwrócił wpisów
+                audit_trail = meta.get('audit_trail') or [
                     {
                         "crnn result:": meta.get('crnn_result', 'N/A'),
                         "crnn+capsnet result:": raw_word_text,
-                        "final result:": meta.get('final_result', '')
+                        "final result:": meta.get('final_result', ''),
+                        "routed_to_capsnet": routed_flag,
+                        "uncertainty_source": meta.get('uncertainty_source', 'none'),
+                        "changed_by_capsnet": changed_cnt > 0,
+                        "forced_lc": forced_lc_cnt > 0,
                     }
-                ])
+                ]
 
-                # Aktualizacja metadanych dla UI z zachowaniem wymaganych kluczy hover
+                # Uzupełniamy metadane słowa o ramkę i pola diagnostyczne dla UI
                 meta.update({
                     'box': (bx, by, bw, bh),
                     'crnn_result': meta.get('crnn_result', ''),
                     'capsnet_result': raw_word_text,
                     'final_result': meta.get('final_result', ''),
+                    'routed_to_capsnet': routed_flag,
+                    'caps_changed_count': changed_cnt,
+                    'caps_forced_lc_count': forced_lc_cnt,
+                    'uncertainty_source': meta.get('uncertainty_source', 'none'),
                     'audit_trail': audit_trail
                 })
-                
+
                 current_crops.append((word_img, (bx, by, bw, bh)))
                 current_metas.append(meta)
+
+        # Podsumowanie diagnostyczne CapsNet dla przetworzonej strony
+        if current_metas:
+            tqdm.write(
+                f"[{now()}] Diagnostyka strony: słowa routowane do CapsNet={total_routed_words}/{len(current_metas)}, "
+                f"zmiany CapsNet={total_caps_changes}, wymuszenia '~'={total_caps_forced_lc}"
+            )
 
         return {
             'path': package['path'],
             'shape': current_img.shape[::-1],
             'crops': current_crops,
-            'metadatas': current_metas
+            'metadatas': current_metas,
+            'capsnet_metrics': {
+                'routed_words': total_routed_words,
+                'total_words': len(current_metas),
+                'caps_changed_count': total_caps_changes,
+                'caps_forced_lc_count': total_caps_forced_lc,
+            }
         }
+
+
+    @staticmethod
+    def _configure_pdf_font(pdf, default_size=12.0):
+        """Rejestruje czcionkę TrueType Unicode dla polskich znaków z bezpiecznym fallbackiem do Helvetica."""
+        raw_env_font = (os.getenv("PDF_FONT_PATH") or "").strip()
+        if len(raw_env_font) >= 2 and raw_env_font[0] == raw_env_font[-1] and raw_env_font[0] in ("'", '"'):
+            raw_env_font = raw_env_font[1:-1].strip()
+
+        win_dir = os.environ.get("WINDIR", r"C:\Windows")
+        candidates = [
+            raw_env_font,
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            os.path.join(win_dir, "Fonts", "DejaVuSans.ttf"),
+            os.path.join(win_dir, "Fonts", "arial.ttf"),
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+        ]
+        try:
+            import matplotlib
+            candidates.append(os.path.join(matplotlib.get_data_path(), "fonts", "ttf", "DejaVuSans.ttf"))
+        except Exception:
+            pass
+
+        font_family = "UnicodeSans"
+        for font_path in dict.fromkeys(c for c in candidates if c):
+            if not os.path.isfile(font_path):
+                continue
+            try:
+                pdf.add_font(font_family, "", font_path)
+                pdf.set_font(font_family, size=max(1.0, float(default_size)))
+                return font_family, True
+            except Exception as e:
+                tqdm.write(f"[{now()}] Ostrzeżenie: Nie udało się załadować czcionki PDF ({font_path}): {e}")
+
+        tqdm.write(f"[{now()}] Ostrzeżenie: Brak czcionki TTF Unicode – używam Helvetica (znaki spoza Latin-1 zostaną zastąpione).")
+        pdf.set_font("Helvetica", size=max(1.0, float(default_size)))
+        return "Helvetica", False
+
 
     @staticmethod
     def save_to_pdf(line_crops, metadatas, img_shape, output_path, original_img_path):
-        """ Zapis pojedynczej strony do PDF w trybie liniowym. """
-        h_img, w_img = img_shape
+        """ Zapis pojedynczej strony do PDF w trybie liniowym z obsługą polskich znaków. """
+        h_img, w_img = float(img_shape[0]), float(img_shape[1])
+        if w_img <= 0 or h_img <= 0:
+            raise ValueError(f"Nieprawidłowe wymiary strony PDF: {img_shape}")
 
-        # Tworzymy dokument o wymiarach oryginalnego obrazu
         pdf = FPDF(unit="pt", format=[w_img, h_img])
+        pdf.set_margins(0, 0, 0)
+        pdf.set_auto_page_break(auto=False)
         pdf.add_page()
 
-        # Wstawiamy oryginalny skan jako tło
         pdf.image(original_img_path, x=0, y=0, w=w_img, h=h_img)
-
-        # Konfiguracja warstwy tekstowej
         pdf.set_text_color(0, 0, 255)
-        pdf.set_font("Helvetica", size=12)
+        font_family, is_unicode = CRNNInferencePipeline._configure_pdf_font(pdf, default_size=12.0)
 
-        for i, (crop, (bx, by, bw, bh)) in enumerate(line_crops):
-            # Pobieramy ostateczny wynik po kaskadzie (CRNN + CapsNet + Transformer)
-            text = metadatas[i].get('final_result', '')
+        for (_, (bx, by, bw, bh)), meta in zip(line_crops, metadatas):
+            text = " ".join(str(meta.get('final_result') or '').splitlines()).strip()
+            if not text:
+                continue
+            if not is_unicode:
+                text = text.encode("latin-1", errors="replace").decode("latin-1")
 
-            if not text.strip():
+            bw_f, bh_f = float(bw), float(bh)
+            if bw_f <= 0 or bh_f <= 0:
                 continue
 
-            # Dynamiczne dopasowanie rozmiaru czcionki do wysokości wyciętej linii (mnożnik, żeby się mieściły)
-            font_size = bh * 0.75
-            pdf.set_font_size(font_size)
+            pdf.set_font(font_family, size=max(1.0, bh_f * 0.75))
+            pdf.set_xy(float(bx), float(by))
+            pdf.cell(w=bw_f, h=bh_f, text=text, border=0)
 
-            # Ustawiamy kursor na początku linii (współrzędne z Line Followera)
-            pdf.set_xy(bx, by)
-
-            # Wpisujemy całą linię tekstu
-            pdf.cell(w=bw, h=bh, text=text, border=0)
-
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         pdf.output(output_path)
-        print(f"Wygenerowano PDF strony: {output_path}")
+        tqdm.write(f'Wygenerowano PDF strony: {output_path}')
+
 
     @staticmethod
     def save_book_to_pdf(book_data, output_path):
-        """ Scalanie wielu stron tekstu pisanego w jeden plik PDF, nanosząc rozpoznany tekst linia po linii.
-            Dzięki temu zachowujemy oryginalny układ akapitów. """
+        """ Scalanie wielu stron tekstu pisanego w jeden plik PDF z obsługą polskich znaków. """
         pdf = FPDF(unit="pt")
+        pdf.set_margins(0, 0, 0)
+        pdf.set_auto_page_break(auto=False)
+        font_family, is_unicode = CRNNInferencePipeline._configure_pdf_font(pdf, default_size=12.0)
+
         for page in book_data:
-            w_img, h_img = page['shape']
+            w_img, h_img = float(page['shape'][0]), float(page['shape'][1])
+            if w_img <= 0 or h_img <= 0:
+                continue
+
             pdf.add_page(format=(w_img, h_img))
-
-            # Tłem jest oryginalny skan strony
             pdf.image(page['path'], x=0, y=0, w=w_img, h=h_img)
-
-            # Ustawienia czcionki dla warstwy tekstowej
             pdf.set_text_color(0, 0, 255)
 
-            # Przetwarzamy każdą linię zapisaną w metadanych strony
             for crop_info, meta in zip(page['crops'], page['metadatas']):
-                # bx, by, bw, bh to współrzędne linii
                 bx, by, bw, bh = crop_info[1]
-                text = meta.get('final_result', '')
+                text = " ".join(str(meta.get('final_result') or '').splitlines()).strip()
+                if not text:
+                    continue
+                if not is_unicode:
+                    text = text.encode("latin-1", errors="replace").decode("latin-1")
 
-                if not text.strip(): continue
+                bw_f, bh_f = float(bw), float(bh)
+                if bw_f <= 0 or bh_f <= 0:
+                    continue
 
-                # Skalujemy czcionkę dynamicznie do wysokości linii
-                pdf.set_font("Helvetica", size=bh * 0.75)
-                pdf.set_xy(bx, by)
+                pdf.set_font(font_family, size=max(1.0, bh_f * 0.75))
+                pdf.set_xy(float(bx), float(by))
+                pdf.cell(w=bw_f, h=bh_f, text=text, border=0)
 
-                # Wpisujemy tekst linii
-                pdf.cell(w=bw, h=bh, text=text, border=0)
-
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
         pdf.output(output_path)
-        print(f"Zapisano dokument PDF (tryb linii): {output_path}")
+        tqdm.write(f'Zapisano dokument PDF (tryb linii): {output_path}')
+
 
     @staticmethod
     def _save_checkpoint_json(data, filename="htr_session_checkpoint.json"):
@@ -1865,7 +2248,8 @@ class CRNNInferencePipeline:
             with open(filename, 'w', encoding='utf-8') as f:
                 json.dump(checkpoint_data, f, ensure_ascii=False, indent=4)
         except Exception as e:
-            print(f"   [Błąd zapisu checkpointu] {e}")
+            tqdm.write(f'   [Błąd zapisu checkpointu] {e}')
+
 
     @staticmethod
     def load_checkpoint(filename="htr_session_checkpoint.json"):
@@ -1875,47 +2259,65 @@ class CRNNInferencePipeline:
                 return json.load(f)
         return None
 
+
     def _ctc_beam_search(self, log_probs, char_images=None, beam_width=3, T=1.4):
         """ Zmodernizowany Beam Search z integracją CapsNet i kalibracją T. """
         # Dzielimy logity przez T przed softmaxem, aby wygładzić pewność modelu
         probs = func.softmax(log_probs.float() / T, dim=-1)
 
         steps, num_classes = probs.shape
+        k_width = min(beam_width, num_classes)
         beams = [(1.0, [])]
+
+        if self.refiner and char_images:
+            self.refiner.capsnet.eval()
 
         for t in range(steps):
             next_beams = []
             p_t = probs[t]
 
             # Czy CRNN jest niepewny w tym kroku czasowym?
-            if p_t.max() < 0.6 and self.refiner and char_images is not None:
+            if p_t.max() < 0.6 and self.refiner and char_images:
                 # Próbujemy dopasować obraz znaku do kroku czasowego t
-                char_idx = int((t / steps) * len(char_images))
+                char_idx = int((t / max(steps, 1)) * len(char_images))
                 if char_idx < len(char_images):
-                    crop = char_images[char_idx]
+                    crop = char_images[char_idx].to(self.device)
+                    if crop.dim() == 2:
+                        crop = crop.unsqueeze(0).unsqueeze(0)
+                    elif crop.dim() == 3:
+                        crop = crop.unsqueeze(0)
 
-                    # Dummy tensors dla wywołania CapsNet w locie
-                    dummy_ctx = torch.zeros(1, 1024).to(self.device)
-                    dummy_conf = torch.zeros(1).to(self.device)  # 0.0, bo to czysta wizja, bez fuzji językowej
-                    dummy_probs = torch.zeros(1, len(self.char_list) + 1).to(self.device)
+                    # Dummy tensors dla wywołania CapsNet w locie (zgodne z liczbą klas łącznie z [blank])
+                    dummy_ctx = torch.zeros(1, 1024, device=self.device)
+                    dummy_conf = torch.zeros(1, device=self.device)  # 0.0, bo to czysta wizja, bez fuzji językowej
+                    dummy_probs = torch.zeros(1, len(self.char_list), device=self.device)
 
-                    caps_out = self.refiner.capsnet(
-                        crop,
-                        word_context=dummy_ctx,
-                        confidence=dummy_conf,
-                        crnn_probs=dummy_probs
-                    )
-                    caps_logits = caps_out[0] if isinstance(caps_out, tuple) else caps_out
-                    caps_p = func.softmax(caps_logits / T, dim=-1).squeeze()
+                    with torch.no_grad():
+                        caps_out = self.refiner.capsnet(
+                            crop,
+                            word_context=dummy_ctx,
+                            confidence=dummy_conf,
+                            crnn_probs=dummy_probs
+                        )
 
-                    # 40% CRNN + 60% CapsNet
-                    p_t = (0.4 * p_t) + (0.6 * caps_p)
+                    if isinstance(caps_out, dict):
+                        caps_logits = caps_out["norms"]
+                    elif isinstance(caps_out, (tuple, list)):
+                        caps_logits = caps_out[0]
+                    else:
+                        caps_logits = caps_out
+
+                    caps_p = func.softmax(caps_logits.float() / T, dim=-1).reshape(-1)
+
+                    # 40% CRNN + 60% CapsNet (przy zgodnej liczbie klas)
+                    if caps_p.shape == p_t.shape:
+                        p_t = (0.4 * p_t) + (0.6 * caps_p)
 
             # Pobieramy k-najlepszych kandydatów dla obecnego kroku
-            topk_p, topk_idx = torch.topk(p_t, k=beam_width)
+            topk_p, topk_idx = torch.topk(p_t, k=k_width)
 
             for score, seq in beams:
-                for i in range(beam_width):
+                for i in range(k_width):
                     new_score = score * topk_p[i].item()  # Mnożymy prawdopodobieństwa
                     new_seq = seq + [topk_idx[i].item()]
                     next_beams.append((new_score, new_seq))
@@ -1932,7 +2334,8 @@ class CRNNInferencePipeline:
             for idx in seq:
                 if idx != prev and idx != 0:
                     char = self.idx_to_char.get(idx, '')
-                    if char: decoded.append(char)
+                    if char:
+                        decoded.append(char)
                 prev = idx
 
             text = "".join(decoded)
@@ -1942,6 +2345,7 @@ class CRNNInferencePipeline:
                 decoded_candidates.append((text, score))
 
         return decoded_candidates
+
 
     def _decode_ctc_with_mask(self, logits, timestep_mask=None):
         """ Dekodowanie CTC z automatycznym wstawianiem tagów <unc> dla Transformera. """
@@ -2018,6 +2422,7 @@ class CRNNInferencePipeline:
 
         return "".join(tagged_chars), "".join(plain_chars), res_confs, words_data
 
+
     def load_onnx_if_exists(self):
         """ Ładuje sesję ONNX, jeśli plik jest dostępny na dysku. """
         if os.path.exists(self.onnx_path):
@@ -2025,12 +2430,13 @@ class CRNNInferencePipeline:
                 # Ustawiamy CUDA, jeśli jest dostępna, inaczej CPU
                 providers = ['CUDAExecutionProvider', 'CPUExecutionProvider']
                 self.ort_session = ort.InferenceSession(self.onnx_path, providers=providers)
-                print(f"[{time.strftime('%H:%M:%S')}] Szybka ścieżka ONNX aktywowana.")
+                tqdm.write(f"[{time.strftime('%H:%M:%S')}] Szybka ścieżka ONNX aktywowana.")
             except Exception as e:
-                print(f"Błąd ładowania ONNX: {e}")
+                tqdm.write(f'Błąd ładowania ONNX: {e}')
+
 
     def predict_word_fast(self, image_tensor):
-        """ Ultra-szybka inferencja przez ONNX dla pojedynczych wywołań z UI. """
+        """ Szybka inferencja przez ONNX dla pojedynczych wywołań z UI. """
         if self.ort_session is None:
             # Fallback do PyTorcha, jeśli ONNX z jakiegoś powodu nie ma
             return self.model(image_tensor)[0]
@@ -2040,31 +2446,193 @@ class CRNNInferencePipeline:
         logits = self.ort_session.run(None, inputs)[0]
         return torch.tensor(logits).to(self.device)
 
+
     def encode(self, char):
         """ Mapuje znak na indeks dla tunera. """
         # Odwracamy słownik idx_to_char lub używamy char_list
         char_to_idx = {v: k for k, v in self.idx_to_char.items()}
         return char_to_idx.get(char, None)
 
+
     def get_num_classes(self):
-        return len(self.char_list) + 1
+        # Już nie +1, bo w idx_to_char mamy [blank] jako indeks 0
+        return len(self.char_list)
+
+
+def upload_trained_artifacts_to_hf(model_artifacts, dataset_root=None):
+    """ Opcjonalnie wysyła wytrenowane wagi (oraz wybrane zbiory przy HF_UPLOAD_DATA=1) na Hugging Face. """
+    import fnmatch
+    import os
+
+    def _clean_env(name, default=""):
+        """ Pobiera zmienną środowiskową i usuwa cudzysłowy, jeśli są obecne. """
+        val = (os.getenv(name) or default).strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1].strip()
+        return val
+
+    truthy = ("1", "true", "yes", "on")
+    upload_enabled = (
+        _clean_env("ENABLE_HF_UPLOAD", "0").lower() in truthy
+        or _clean_env("UPLOAD_TO_HF", "0").lower() in truthy
+    )
+    if not upload_enabled:
+        return False
+
+    model_repo_id = _clean_env("HF_MODEL_REPO_ID") or _clean_env("HF_REPO_ID")
+    upload_data = _clean_env("HF_UPLOAD_DATA", "0").lower() in truthy
+    dataset_repo_id = _clean_env("HF_DATASET_REPO_ID")
+    hf_token = _clean_env("HF_TOKEN") or None
+    is_private = _clean_env("HF_PRIVATE", "1").lower() not in ("0", "false", "no", "off")
+
+    if not model_repo_id and not (upload_data and dataset_repo_id):
+        tqdm.write(
+            f"[{now()}] [WARN] ENABLE_HF_UPLOAD=1, ale brak HF_MODEL_REPO_ID / HF_REPO_ID "
+            "(oraz HF_DATASET_REPO_ID przy HF_UPLOAD_DATA=1) – pomijam upload."
+        )
+        return False
+
+    try:
+        from huggingface_hub import HfApi
+    except ImportError:
+        tqdm.write(f"[{now()}] [WARN] Brak biblioteki huggingface_hub – pomijam upload na Hugging Face.")
+        return False
+
+    ignore_patterns = ["*.tmp", "__pycache__/*", "**/__pycache__/*", "*.pyc", ".DS_Store"]
+
+    def _has_uploadable_content(path):
+        if path.is_file():
+            try:
+                return path.stat().st_size > 0
+            except OSError:
+                return False
+        if path.is_dir():
+            for item in path.rglob("*"):
+                if not item.is_file() or item.is_symlink():
+                    continue
+                rel = item.relative_to(path)
+                if "__pycache__" in rel.parts:
+                    continue
+                if any(
+                    fnmatch.fnmatch(rel.name, pat) or fnmatch.fnmatch(rel.as_posix(), pat)
+                    for pat in ignore_patterns
+                ):
+                    continue
+                try:
+                    if item.stat().st_size > 0:
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    api = HfApi(token=hf_token)
+    uploaded_any = False
+    had_error = False
+
+    def _upload_items(repo_id, repo_type, items):
+        nonlocal uploaded_any, had_error
+        valid_items = [(p, remote) for p, remote in items if p is not None and _has_uploadable_content(p)]
+        if not valid_items:
+            tqdm.write(f"[{now()}] [INFO] Brak niepustych plików do wysłania do {repo_id} ({repo_type}).")
+            return
+
+        try:
+            api.create_repo(repo_id=repo_id, repo_type=repo_type, private=is_private, exist_ok=True)
+        except Exception as e:
+            had_error = True
+            tqdm.write(
+                f"[{now()}] [ERROR] Nie udało się utworzyć/zweryfikować repozytorium HF {repo_id} "
+                f"({repo_type}): {e} (sprawdź HF_TOKEN)."
+            )
+            return
+
+        for local_path, remote_path in valid_items:
+            try:
+                if local_path.is_file():
+                    api.upload_file(
+                        path_or_fileobj=str(local_path),
+                        path_in_repo=remote_path,
+                        repo_id=repo_id,
+                        repo_type=repo_type,
+                        commit_message=f"Upload {local_path.name}",
+                    )
+                else:
+                    api.upload_folder(
+                        folder_path=str(local_path),
+                        path_in_repo=remote_path,
+                        repo_id=repo_id,
+                        repo_type=repo_type,
+                        ignore_patterns=ignore_patterns,
+                        commit_message=f"Upload folder {local_path.name}",
+                    )
+                uploaded_any = True
+                tqdm.write(f"[{now()}] [INFO] Wysłano na HF ({repo_type}): {repo_id}/{remote_path}")
+            except Exception as e:
+                had_error = True
+                tqdm.write(f"[{now()}] [ERROR] Błąd wysyłania {local_path.name} do {repo_id}: {e}")
+
+    if model_repo_id:
+        model_items = []
+        subdir_map = {"CRNN": "hwr", "CapsNet": "hcr", "Transformer": "transformer"}
+        for name, raw_path in model_artifacts.items():
+            if not raw_path:
+                continue
+            local_path = Path(raw_path)
+            if not local_path.exists():
+                continue
+            subdir = subdir_map.get(name, name.lower())
+            if local_path.is_file():
+                remote_path = f"output_data/checkpoints/{subdir}/{local_path.name}"
+            else:
+                remote_path = f"output_data/checkpoints/{subdir}"
+            model_items.append((local_path, remote_path))
+        _upload_items(model_repo_id, "model", model_items)
+
+    if upload_data and dataset_repo_id and dataset_root is not None:
+        root_path = Path(dataset_root)
+        dataset_items = [
+            (root_path / "clean_dataset_processed.h5", "clean_dataset_processed.h5"),
+            (root_path / "clean_corpus.txt", "clean_corpus.txt"),
+            (root_path / "transformer_train_pl_pages.json", "transformer_train_pl_pages.json"),
+            (root_path / "dataset.npz", "dataset.npz"),
+        ]
+        _upload_items(dataset_repo_id, "dataset", dataset_items)
+
+    return uploaded_any and not had_error
+
 
 if __name__ == "__main__":
-    print(f"[{now()}] Urządzenie: {DEVICE}")
-    print(f"[{now()}] Zalogowano użytkownika: {getpass.getuser()}")
-    print(f"[{now()}] Folder roboczy: {BASE_DIR}")
+    tqdm.write(f'[{now()}] Urządzenie: {DEVICE}')
+    tqdm.write(f'[{now()}] Zalogowano użytkownika: {getpass.getuser()}')
+    tqdm.write(f'[{now()}] Folder roboczy: {BASE_DIR}')
 
-    weights_check = {
-        "CRNN": CRNN_WEIGHTS_PATH.exists(),
-        "CapsNet": CAPS_WEIGHTS_PATH.exists(),
-        "Transformer": Path(TRANSFORMER_PATH).exists()
+    # Sprawdzamy dostępność wag modeli i raportujemy status
+    crnn_path = Path(CRNN_WEIGHTS_PATH) if CRNN_WEIGHTS_PATH else None
+    caps_path = Path(CAPS_WEIGHTS_PATH) if CAPS_WEIGHTS_PATH else None
+    transformer_path = Path(TRANSFORMER_PATH) if TRANSFORMER_PATH else None
+
+    # Tworzymy słownik ścieżek do artefaktów modeli
+    artifact_paths = {
+        "CRNN": crnn_path,
+        "CapsNet": caps_path,
+        "Transformer": transformer_path,
     }
 
+    # Sprawdzamy, czy pliki wag istnieją i raportujemy status
+    weights_check = {
+        name: bool(path and path.exists())
+        for name, path in artifact_paths.items()
+    }
+
+    # Wyświetlamy status wag modeli w konsoli
     for model_name, exists in weights_check.items():
         status = "OK" if exists else "BRAK PLIKU"
-        print(f"[{now()}] Status wag {model_name}: {status}")
+        tqdm.write(f'[{now()}] Status wag {model_name}: {status}')
 
-    print("Aplikacja gotowa do obsługi żądań przez Backend.py.")
+    # Na koniec próbujemy wysłać wytrenowane artefakty na Hugging Face, jeśli ENABLE_HF_UPLOAD=1
+    upload_trained_artifacts_to_hf(artifact_paths, dataset_root=Path(BASE_DIR) if BASE_DIR else None)
+
+    tqdm.write('Aplikacja gotowa do obsługi żądań przez Backend.py.')
 
 """
 PROJECT_DIR="$HOME/HCR"
@@ -2105,7 +2673,7 @@ systemd-inhibit docker run -it --rm --name trening_htr \
      -v "$HOME/.cache/torch:/root/.cache/torch" \
      -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
      -v "$PROJECT_DIR:/app" \
-     -v "$PROJECT_DIR/Data:/app/data:rw" \
+     -v "$PROJECT_DIR/Data:/app/Data:rw" \
      htr-worker:v6 \
      python3 -B run_all.py
 """

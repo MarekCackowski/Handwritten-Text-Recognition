@@ -1,15 +1,17 @@
-# Ukryte środowiska
-.venv
-.venv-1
-.git
-.vscode
-__pycache__
+# Środowiska i cache
+.venv/
+.venv-1/
+.vscode/
+__pycache__/
+*.py[cod]
+.env
 
-# Foldery z danymi
+# Dane i artefakty
 Data/
-dataset_ct/
 output_data/
+dataset_ct/
 raw_ct_pngs/
+mlruns/
 
-# Zignorowanie logów
-training.log
+# Logi
+*.log

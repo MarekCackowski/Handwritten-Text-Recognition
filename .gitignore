@@ -12,3 +12,14 @@ downloads/
 .idea/
 .vscode/
 .DS_Store
+data/
+mlruns/
+mlflow.db
+linux_export/
+.venv/
+*.log
+*.pt
+*.onnx
+*.ckpt
+debug_*.png
+Magisterka.docx

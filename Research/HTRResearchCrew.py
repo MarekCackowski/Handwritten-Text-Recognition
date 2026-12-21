@@ -1,3 +1,4 @@
+from tqdm import tqdm
 import os
 from crewai import Agent, Task, Crew, Process
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -113,11 +114,11 @@ htr_crew = Crew(
     verbose=True
 )
 
-print("Uruchamianie HTR Research Crew.")
+tqdm.write('Uruchamianie HTR Research Crew.')
 result = htr_crew.kickoff()
 
 # Zapis do pliku
 with open("research_results.md", "w", encoding="utf-8") as f:
     f.write(str(result))
 
-print('Sprawdź research_results.md')
+tqdm.write('Sprawdź research_results.md')

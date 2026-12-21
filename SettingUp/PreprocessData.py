@@ -79,12 +79,12 @@ def create_database():
     labels = []
     chars = set()
 
-    print(f"Scanning images in {SOURCE_FOLDER}.")
+    tqdm.write(f'Scanning images in {SOURCE_FOLDER}.')
 
     # Walk through all subfolders to find .png files
     files = [os.path.join(dp, f) for dp, dn, filenames in os.walk(SOURCE_FOLDER) for f in filenames if
              f.endswith('.png')]
-    print(f"Found {len(files)} image files.")
+    tqdm.write(f'Found {len(files)} image files.')
 
     for file_path in tqdm(files):
         filename = os.path.basename(file_path)
@@ -101,16 +101,16 @@ def create_database():
             labels.append(label)
             chars.update(list(label))
 
-    print(f"Processed {len(data)} valid samples.")
+    tqdm.write(f'Processed {len(data)} valid samples.')
 
     if len(data) == 0:
-        print("Error: No data found. Check your SOURCE_FOLDER path.")
+        tqdm.write('Error: No data found. Check your SOURCE_FOLDER path.')
         return
 
-    print("Splitting Data (90% Train, 10% Val).")
+    tqdm.write('Splitting Data (90% Train, 10% Val).')
     X_train, X_val, y_train, y_val = train_test_split(data, labels, test_size=0.1, random_state=42)
 
-    print(f"Saving to {OUTPUT_H5}.")
+    tqdm.write(f'Saving to {OUTPUT_H5}.')
     with h5py.File(OUTPUT_H5, 'w') as f:
         # Train
         g_train = f.create_group('train')
@@ -126,8 +126,8 @@ def create_database():
         # Vocab
         char_list = "".join(sorted(list(chars)))
         f.attrs['char_list'] = char_list
-        print(f"Done. Vocab Size: {len(char_list)}")
-        print(f"Characters Found: {char_list}")
+        tqdm.write(f'Done. Vocab Size: {len(char_list)}')
+        tqdm.write(f'Characters Found: {char_list}')
 
 
 if __name__ == "__main__":

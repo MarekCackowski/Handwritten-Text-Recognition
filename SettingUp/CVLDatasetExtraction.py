@@ -367,7 +367,7 @@ if __name__ == "__main__":
         for file in f:
             if file.endswith(('.png', '.jpg', '.tif')): files.append(os.path.join(r, file))
 
-    print(f"Processing {len(files)} lines...")
+    tqdm.write(f'Processing {len(files)} lines...')
 
     total_words_saved = 0
 
@@ -499,8 +499,8 @@ if __name__ == "__main__":
 
 
         except Exception as e:
-            # print(f"CRITICAL ERROR on {os.path.basename(line_path)}: {e}")
+            tqdm.write(f"CRITICAL ERROR on {os.path.basename(line_path)}: {e}")
             continue
 
     display_count = total_words_saved if total_words_saved is not None else 0
-    print(f"\nDone. Total words extracted and labeled: {display_count}")
+    tqdm.write(f'Done. Total words extracted and labeled: {display_count}')

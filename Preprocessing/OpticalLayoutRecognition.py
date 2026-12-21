@@ -1,3 +1,4 @@
+from tqdm import tqdm
 import random
 import numpy as np
 import cv2 as cv
@@ -18,11 +19,11 @@ class SegmentationRefiner:
     def _load_model(self):
         if os.path.exists(self.model_path):
             try:
-                print(f"[Refiner] Ładowanie modelu RF z {self.model_path}.")
+                tqdm.write(f'[Refiner] Ładowanie modelu RF z {self.model_path}.')
                 with open(self.model_path, 'rb') as f:
                     return pickle.load(f)
             except Exception as e:
-                print(f"[Refiner] Error {e}")
+                tqdm.write(f'[Refiner] Error {e}')
                 return None
         else:
             return None

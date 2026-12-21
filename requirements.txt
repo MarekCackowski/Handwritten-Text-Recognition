@@ -1,10 +1,14 @@
 # BAZY I CHMURA
-celery==5.3.6          # Asynchroniczna kolejka zadań
+celery==5.3.6          # Asynchroniczna kolejka zadań (Worker i API)
 redis==5.0.1           # Klient bazy in-memory i brokera wiadomości
 pymongo>=4.6.0         # Sterownik do MongoDB
 motor                  # Asynchroniczny klient MongoDB
 minio                  # Obsługa Object Storage
+sqlalchemy>=2.0.0      # Obsługa PostgreSQL (htr_pipeline_runs w InitDatabases.py)
+psycopg2-binary        # Sterownik PostgreSQL dla SQLAlchemy
 python-dotenv          # Do wczytywania zmiennych środowiskowych
+lxml>=5.0.0            # Parsowanie plików XML (adnotacje zbiorów danych, np. IAM/CVL)
+kaggle                 # Pobieranie zbiorów danych (IAM/PHSF) przez API Kaggle
 
 # UCZENIE MASZYNOWE I INFRASTRUKTURA
 torch>=2.2.0           # Stabilne torch.amp.autocast i natywna atencja SDPA
@@ -15,9 +19,10 @@ onnx                   # Kwantyzacja
 onnxruntime-gpu        # Silnik inferencyjny ONNX. Drastycznie przyspiesza predykcję na produkcji
 peft                   # Multi-tenancy (LoRA / Adaptery użytkowników)
 accelerate>=0.28.0     # Obsługa DeepSpeed i FSDP; niezbędne do treningu na ograniczonym VRAM
+optuna>=3.6.0          # Automatyczne strojenie hiperparametrów (TPE / MedianPruner) dla Modelu CapsNet, który operuje na wycinkach, więc ważne są optymalne proporcje PURE/PHSF/eMNIST i współczynnik wygaszania kapsułek
 
 # PRZETWARZANIE OBRAZU I ML WIZYJNY
-numpy>=1.24.0,<2.0.0   # 
+numpy>=1.24.0,<2.0.0   # Kompatybilność z OpenCV, PyTorch oraz bibliotekami naukowymi
 opencv-python-headless # Podstawa operacji na macierzach obrazu i morfologii
 Pillow                 # Backend do wczytywania obrazów. Krytyczny dla kompatybilności z torchvision
 h5py                   # Wydajny zapis dużych datasetów
@@ -62,8 +67,8 @@ langdetect>=1.0.9      # Wykrywanie języka (linie CVL są też po niemiecku)
 fastapi                # Framework API
 starlette              # Framework ASGI, na którym bazuje FastAPI
 python-multipart       # Wymagane przez FastAPI do obsługi UploadFile i Form
+python-magic           # Weryfikacja typów MIME przesyłanych plików obrazów
 uvicorn[standard]      # Serwer z optymalizacjami C++ (szybsza pętla zdarzeń)
-celery>=5.3.6          # Stabilna wersja wspierająca Python 3.10 i wyższe (Worker)
 requests>=2.31.0       # Komunikacja z API
 prometheus-fastapi-instrumentator # Automatyczna ekspozycja metryk FastAPI
 

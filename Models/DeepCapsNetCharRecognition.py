@@ -1,101 +1,82 @@
-import gc
 import os
+import sys
 import random
 import warnings
 import time
-import contextlib
-from datetime import datetime
-import json
-
+from functools import partial
+from collections import Counter, defaultdict
 import numpy as np
-import pandas as pd
-from Models.ResNetCRNNWordRecognition import CurriculumDataAgent
-import h5py
 import cv2 as cv
-import seaborn as sns
-import matplotlib.pyplot as plt
-from PIL import Image, UnidentifiedImageError
-from sklearn.metrics import confusion_matrix
+from PIL import Image
 from tqdm import tqdm
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as func
-from torch.optim.lr_scheduler import OneCycleLR
-from torch.utils.data import DataLoader, Dataset, ConcatDataset, random_split, WeightedRandomSampler
+from torch.utils.data import DataLoader, Dataset, ConcatDataset, WeightedRandomSampler
 
 from torchvision import datasets
-from torchvision.transforms import v2
-from torchvision.transforms.v2 import functional as f_v2
 from torchvision.ops import DeformConv2d
-
-from Preprocessing.Preprocessing import Preprocessing
+import torchvision.transforms as v2
+from Models.Evaluation import (
+    build_emnist_class_mask,
+    calculate_cer,
+    calculate_cer_on_hard_cases,
+)
 
 # Pasek postępu
 try:
     from run_all import epoch_progress_bar
 except ImportError:
-    def epoch_progress_bar(iterable, total_epochs: int, stage_name: str, initial: int = 0):
-        return tqdm(
-            iterable,
-            total=total_epochs,
-            initial=initial,
-            desc=f"{stage_name} | Epoki",
-            unit="ep",
-            bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]{postfix}",
-            dynamic_ncols=True,
-        )
+    def epoch_progress_bar(it, total_epochs, stage_name, initial=0):
+        return tqdm(it, total=total_epochs, initial=initial, desc=f"{stage_name} | Epoki", unit="ep", dynamic_ncols=True)
+
+def now():
+    """ Zwraca aktualny czas w formacie HH:MM:SS, używany do logowania postępu treningu i debugowania. """
+    return time.strftime('%H:%M:%S')
 
 # Globalne konfiguracje
 warnings.filterwarnings("ignore")
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 cv.setNumThreads(0)
-torch.autograd.set_detect_anomaly(False)
 
 # Konfiguracja MLflow
+mlflow_uri = os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
 try:
-    import os
     import mlflow
-    
-    # Neutralizacja zmiennej środowiskowej blokującej zapis lokalny
-    os.environ.pop("MLFLOW_TRACKING_URI", None)
-    
-    # Wymuszenie zgody na używanie lokalnego folderu (omija blokadę nowej wersji MLflow)
     os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
-    
-    # Bezpieczne wymuszenie zapisu do lokalnego folderu mlruns
-    mlflow.set_tracking_uri("file:./mlruns")
-    
+    mlflow.set_tracking_uri(mlflow_uri)
+    mlflow.search_experiments(max_results=1)
     HAS_MLFLOW = True
-    
-except Exception as e:
-    # Złapie zarówno ImportError, jak i każdy inny błąd
-    print(f"Wyłączam MLflow z powodu błędu: {e}")
-    HAS_MLFLOW = False
 
+except Exception as e:
+    # Złapie zarówno brak połączenia z MLflow, jak i brak uprawnień do zapisu w katalogu
+    mlflow = None
+    tqdm.write(f"Wyłączam MLflow ({mlflow_uri}) z powodu błędu: {e}")
+    HAS_MLFLOW = False
 
 IMAGE_SIZE = (64, 64)
 BATCH_SIZE = 16
 ACCUMULATION_STEPS = 12
-WEIGHT_DECAY = 0.0
+WEIGHT_DECAY = 1e-4
 SMOOTHING = 0.1
 STEPS_PER_EPOCH = 7500
 VAL_STEPS_LIMIT = 500
 
 """ MAIN (z dodatkiem PURE)
-    Zaczynamy na silnie zaugmentowanych danych łączących eMNIST oraz realne wycinki PURE z CRNN.
+    Zaczynamy na silnie zaugmentowanych danych łączących EMNIST oraz realne wycinki PURE z CRNN.
     Celem jest budowa szerokiej bazy cech wizualnych i wstępna adaptacja do domeny docelowej od pierwszej epoki.
     Dzięki hybrydzie model uczy się tekstury połączonego pisma, mając jednocześnie geometryczny punkt odniesienia. """
 MAIN_EPOCHS = 8
-INITIAL_LR = 1e-4
+INITIAL_LR = 3.5e-4  # Wyższy niż poprzednie 6e-5, ale mniejszy niż klasyczne 1e-3, bo DeformConv2d i Routing W łatwo destabilizują się przy dużym kroku
 MAIN_WORKERS = 4
 
-""" FINE TUNE (wyostrzenie modelu na czystym eMNIST)
-    Powrót do czystego zbioru eMNIST (tylko idealne wzorce). Celem jest Stabilizacja wag i wyprostowanie filtrów.
+""" FINE TUNE (wyostrzenie modelu na czystym EMNIST)
+    Powrót do czystego zbioru EMNIST (tylko idealne wzorce). Celem jest stabilizacja wag i wyprostowanie filtrów.
     Po kontakcie z szumem w fazie MAIN, model przypomina sobie idealną geometrię znaków, co zapobiega overfittingowi
     do artefaktów preprocessingu. """
-FINE_TUNE_EPOCHS = 6
-FINE_TUNE_LR = 5e-5
+FINE_TUNE_EPOCHS = 12 # Używamy większej liczby epok, bo przekazujemy znacznie mnie próbek
+FINE_TUNE_LR = 1e-4  # 3.5x mniejszy niż INITIAL_LR, aby wyostrzyć detale rekonstrukcją BCE+SSIM bez nadpisania cech z fazy MAIN
 FINE_WORKERS = 2
 
 """ HARD MINING (włączanie decyzyjności modelu)
@@ -104,306 +85,49 @@ FINE_WORKERS = 2
     Zamrożenie bazy wizualnej pozwala na wyższy impuls, który re-kalibruje wyłącznie mechanizm 
     routingu i głowice pod specyficzne pomyłki kaskady, chroniąc model przed katastroficznym zapominaniem. """
 HARD_MINING_EPOCHS = 8
-HARD_MINING_LR = 1e-4
+HARD_MINING_LR = 5.0e-5  # Wyższy impuls niż w FINE_TUNE, potrzebny do przestawienia macierzy routingu W i AttentionRouting na mylone pary CRNN
 HARD_WORKERS = 4
 
-LR_USER_CAPS = 1e-6  # Bardzo mały LR, by dociągnąć model, nie psując go
-ADAPT_EPOCHS = 4
-
-DEVICE = torch.device('cuda')
-
-# BASE_DIR mapuje na C:\OCR przez wolumen /app/data
-BASE_DIR = "/app/data"
-
-# OUTPUT_ROOT mapuje na ./output_data przez wolumen /app/output_data
+# Lokalizacja katalogów danych i wyjściowych
+BASE_DIR = os.getenv("BASE_DIR", "/app/Data")
 OUTPUT_ROOT = "/app/output_data"
 
-# Ścieżki do modeli i debugowania
 CHECKPOINT_DIR = os.path.join(OUTPUT_ROOT, "checkpoints", "hcr")
-DEBUG_DIR = os.path.join(OUTPUT_ROOT, "debug_chars")
 MODEL_NAME = "CharLevelCapsNet.pth"
 
-# Referencja do wag CRNN (potrzebna do etapu kaskady/hard miningu)
-CRNN_CHECKPOINT = os.path.join(OUTPUT_ROOT, "checkpoints", "hwr", "CRNN_Aligned_for_CapsNet.pth")
-
-# Dane wejściowe (zrelatywizowane do punktu montowania BASE_DIR)
 DATA_ROOT_EMNIST = BASE_DIR
 DATA_ROOT_PUNCTUATION = os.path.join(BASE_DIR, "punctuation")
-CRNN_CUSTOM_SAMPLES = "/app/output_data/crnn_crops"
+CRNN_CUSTOM_SAMPLES = os.environ.get(
+    "CRNN_CROPS_DIR",
+    "/home/marek/HCR/output_data/crnn_crops"
+    if os.path.isdir("/home/marek/HCR/output_data/crnn_crops")
+    else os.path.join(OUTPUT_ROOT, "crnn_crops"),
+)
 PHSF_DATA_PATH = os.path.join(BASE_DIR, "dataset.npz")
 
-# Ścieżka do macierzy pomyłek (Confusion Matrix)
-MATRIX_PATH = os.path.join(OUTPUT_ROOT, "confusion_matrix_final")
-
-# Normalizacja - standardowa dla eMNIST, używana przez CapsNet
+# Normalizacja EMNIST używana w treningu i inferencji CapsNet
 EMNIST_NORM_MEAN = [0.1307]
 EMNIST_NORM_STD = [0.3081]
 FINAL_NORM = v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD)
 
-# Inicjalizacja folderów (Docker sam je utworzy na Twoim dysku Windows)
+# Inicjalizacja folderu z checkpointami, jeśli nie istnieje
 os.makedirs(CHECKPOINT_DIR, exist_ok=True)
-os.makedirs(DEBUG_DIR, exist_ok=True)
-
-
-def _clean_and_center_crop(img_uint8: np.ndarray, char_hint: str = None) -> np.ndarray:
-    """ Usuwa odseparowane fragmenty sąsiednich liter dotykające bocznych krawędzi wycinka CRNN,
-        zachowuje znaki diakrytyczne i centruje znak środkiem masy na płótnie 64x64. """
-    if img_uint8 is None or img_uint8.size == 0:
-        return np.zeros((64, 64), dtype=np.uint8)
-
-    if np.mean(img_uint8) > 127:
-        img_uint8 = 255 - img_uint8
-
-    _, thresh = cv.threshold(img_uint8, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
-    num_labels, labels_cc, stats, _ = cv.connectedComponentsWithStats(thresh, connectivity=8)
-
-    if num_labels <= 1:
-        return cv.resize(img_uint8, (64, 64), interpolation=cv.INTER_AREA)
-
-    # Główna składowa znaku (największe pole atramentu)
-    idx_main = 1 + int(np.argmax(stats[1:, cv.CC_STAT_AREA]))
-    mx, my, mw, mh, marea = stats[idx_main]
-    img_w = img_uint8.shape[1]
-
-    clean_mask = np.zeros_like(thresh)
-    for c in range(1, num_labels):
-        x, y, w, h, area = stats[c]
-        if c == idx_main:
-            clean_mask[labels_cc == c] = 255
-            continue
-
-        if area < max(4, int(0.03 * marea)):
-            continue
-
-        """ Odrzucamy fragmenty sąsiednich znaków z CRNN dotykające lewej/prawej krawędzi wycinka,
-            ale zachowujemy znaki diakrytyczne położone w pionowym pasie głównej litery. """
-        touches_side_border = (x <= 1) or (x + w >= img_w - 1)
-        horizontally_detached = (x + w < mx - 2) or (x > mx + mw + 2)
-        if touches_side_border and horizontally_detached:
-            continue
-
-        clean_mask[labels_cc == c] = 255
-
-    coords = cv.findNonZero(clean_mask)
-    if coords is None:
-        return cv.resize(img_uint8, (64, 64), interpolation=cv.INTER_AREA)
-
-    bx, by, bw, bh = cv.boundingRect(coords)
-    if bw <= 1 or bh <= 1:
-        return cv.resize(img_uint8, (64, 64), interpolation=cv.INTER_AREA)
-
-    # Przycięcie skrajnych zbitek poziomych przy zachowaniu szerokich liter ('W', 'M', 'w', 'm')
-    if (bw / float(bh)) > 1.65:
-        target_w = int(bh * 1.5)
-        center_x = bx + bw // 2
-        bx = max(0, center_x - target_w // 2)
-        bw = min(img_w - bx, target_w)
-
-    masked_img = np.where(clean_mask > 0, img_uint8, 0).astype(np.uint8)
-    char_roi = masked_img[by:by + bh, bx:bx + bw]
-    canvas = np.zeros((64, 64), dtype=np.uint8)
-
-    small_chars = {'.', ',', "'", '-', ':', ';', 'i', 'l', 'I', '1'}
-    scale = 48.0 / max(bh, bw, 1)
-    if (char_hint in small_chars) or (char_hint is None and max(bw, bh) <= 18):
-        scale = min(scale, 1.5)
-
-    nw = min(64, max(1, int(bw * scale)))
-    nh = min(64, max(1, int(bh * scale)))
-
-    interp = cv.INTER_AREA if scale < 1.0 else cv.INTER_CUBIC
-    resized = cv.resize(char_roi, (nw, nh), interpolation=interp)
-
-    M = cv.moments(resized.astype(np.float32))
-    if M["m00"] > 0:
-        cx = int(M["m10"] / M["m00"])
-        cy = int(M["m01"] / M["m00"])
-    else:
-        cx, cy = nw // 2, nh // 2
-
-    y_off = 32 - cy
-    x_off = 32 - cx
-
-    y_start = max(0, y_off)
-    y_end = min(64, y_off + nh)
-    x_start = max(0, x_off)
-    x_end = min(64, x_off + nw)
-
-    crop_y_start = max(0, -y_off)
-    crop_y_end = crop_y_start + (y_end - y_start)
-    crop_x_start = max(0, -x_off)
-    crop_x_end = crop_x_start + (x_end - x_start)
-
-    canvas[y_start:y_end, x_start:x_end] = resized[crop_y_start:crop_y_end, crop_x_start:crop_x_end]
-    return canvas
-
-
-def val_process_fn(image: np.ndarray, **kwargs) -> np.ndarray:
-    """ Wrapper wywołujący logikę preprocessingu i wymuszający geometrię 64x64 zgodną z treningiem CapsNet. """
-    processed = Preprocessing.process_for_crnn(np.asarray(image, dtype=np.uint8), target_h=64)
-    return _clean_and_center_crop(processed, char_hint=None)
-
-VAL_TRANSFORMS = v2.Compose([
-    v2.ToImage(),
-    v2.Grayscale(num_output_channels=1),
-    v2.Lambda(val_process_fn), # Geometryczna normalizacja
-    v2.Resize(IMAGE_SIZE, interpolation=v2.InterpolationMode.BILINEAR, antialias=True), # Chroni przed wygładzaniem małych znaków
-    v2.ToDtype(torch.float32, scale=True), # Skalowanie [0, 1]
-    v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD) # Globalne statystyki eMNIST
-])
-
-def now():
-    """ Zwraca aktualną godzinę w formacie dla logów. """
-    return time.strftime('%H:%M:%S')
-
-
-def safe_collate_fn(batch):
-    """ Łączy próbki w paczki, filtrując uszkodzone dane (None).
-        Obsługuje niejednorodność danych (np. stałe wymiary obrazów eMNIST vs
-        zmienne długości etykiet tekstowych), zapewniając stabilność ładowania
-        dla modeli CRNN i CapsNet. """
-    transposed = list(zip(*batch))
-
-    result = []
-    for field in transposed:
-        first_item = field[0]
-
-        # Jeśli to Tensor - sprawdźmy, czy wszystkie mają ten sam kształt
-        if isinstance(first_item, torch.Tensor):
-            shapes = [f.shape for f in field]
-            if all(s == shapes[0] for s in shapes):
-                result.append(torch.stack(field))  # Składamy w jeden tensor
-            else:
-                result.append(list(field))  # Różne rozmiary (np. zmienna szerokość) -> lista
-
-        # Jeśli to liczby (np. indeksy, długości), to zamieniamy na prosty tensor
-        elif isinstance(first_item, (int, float)):
-            result.append(torch.tensor(field))
-
-        # Napisy, listy (geoms), słowniki - zostają listami
-        else:
-            result.append(list(field))
-
-    return result
-
-
-def calculate_stats(loader):
-    """ Oblicza średnią i odchylenie standardowe pikseli dla całego zbioru danych.
-        Zabezpiecza również przed dzieleniem przez zero w przypadku całkowicie pustego zbioru. """
-    sum_ = torch.tensor(0.0)
-    sum_sq = torch.tensor(0.0)
-    total_pixels = 0
-
-    for batch in tqdm(loader, desc="Obliczanie statystyk", leave=False, disable=False):
-        # Batch z HardCharsDataset to krotka, gdzie images to batch[0]
-        if batch is None or len(batch) == 0:
-            continue
-
-        images, *metadata = batch
-        total_pixels += images.numel()
-
-        sum_ += torch.sum(images).cpu()
-        sum_sq += torch.sum(images ** 2).cpu()
-
-    # Zabezpieczenie przed dzieleniem przez zero, gdyby wszystkie paczki były puste
-    if total_pixels == 0:
-        return 0.0, 1.0
-
-    mean = sum_ / total_pixels
-    var = (sum_sq / total_pixels) - (mean ** 2)
-    std = torch.sqrt(torch.clamp(var, min=1e-6))
-    return mean.item(), std.item()
-
-# Służy do surowego odczytu danych przed wyliczeniem normalizacji
-base_transform = v2.Compose([
-
-    v2.ToImage(),
-    v2.Grayscale(num_output_channels=1),
-    v2.Resize(IMAGE_SIZE, antialias=True),
-    v2.ToDtype(torch.float32, scale=True)
-])
-
-
-def prepare_emnist_sample(img, degrees=-90):
-    """ Korekta orientacji eMNIST. Łączy rotację, odbicie lustrzane i transpozycję w jedną operację. """
-    if torch.is_tensor(img):
-        return img.transpose(-1, -2)
-    img = f_v2.rotate(img, degrees)
-    return f_v2.hflip(img)
-
-
-def get_base_transforms(grayscale=True):
-    """ Zwraca listę podstawowych transformacji wizyjnych. W skali szarości, z antyaliasingiem. """
-    # Jawne otypowanie listy jako list[nn.Module]
-    layers: list[nn.Module] = [v2.ToImage()]
-
-    if grayscale:
-        layers.append(v2.Grayscale(num_output_channels=1))
-
-    layers.append(v2.Resize(IMAGE_SIZE, antialias=True))
-
-    return layers
-
 
 def get_unified_htr_char_list():
     """ Jedyna oficjalna, wspólna lista znaków dla CRNN, CapsNetu i całego projektu. """
     return [
-        '!', '"', "'", '(', ')', ',', '-', '.', '/', 
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 
-        ':', ';', '?',                                    
-        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 
-        'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 
-        'U', 'V', 'W', 'X', 'Y', 'Z',                     
-        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 
-        'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 
-        'u', 'v', 'w', 'x', 'y', 'z',                     
-        'Ó', 'ó', 'Ą', 'ą', 'Ć', 'ć', 'Ę', 'ę', 'Ł', 'ł', 
-        'Ń', 'ń', 'Ś', 'ś', 'Ź', 'ź', 'Ż', 'ż'            
+        '!', '"', "'", '(', ')', ',', '-', '.', '/',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+        ':', ';', '?',
+        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J',
+        'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T',
+        'U', 'V', 'W', 'X', 'Y', 'Z',
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+        'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
+        'u', 'v', 'w', 'x', 'y', 'z',
+        'Ó', 'ó', 'Ą', 'ą', 'Ć', 'ć', 'Ę', 'ę', 'Ł', 'ł',
+        'Ń', 'ń', 'Ś', 'ś', 'Ź', 'ź', 'Ż', 'ż'
     ]
-
-# Zamiast sztywnego słownika phsf_mapping, generujemy go w locie:
-CHAR_LIST = get_unified_htr_char_list()
-PHSF_MAPPING = {i: char for i, char in enumerate(CHAR_LIST)}
-
-# EMNIST Trening
-EMNIST_TRANSFORM = v2.Compose([
-    v2.ToImage(),
-    v2.ToDtype(torch.uint8, scale=True), #Uint8 dla JPEG
-    v2.Lambda(prepare_emnist_sample),
-    v2.Resize(IMAGE_SIZE, interpolation=v2.InterpolationMode.BILINEAR, antialias=True),
-    v2.RandomChoice([v2.Identity(), v2.JPEG(quality=(30, 70))]),
-        v2.ToDtype(torch.float32, scale=True), # Przechodzimy na float
-    v2.RandomPerspective(distortion_scale=0.2, p=0.4),
-    v2.RandomAffine(degrees=15, translate=(0.1, 0.1), scale=(0.8, 1.2), shear=10),
-    v2.RandomApply([v2.ElasticTransform(alpha=25.0, sigma=4.0)], p=0.3),
-    v2.RandomApply([v2.GaussianBlur(kernel_size=3, sigma=(0.1, 1.5))], p=0.3),
-    v2.GaussianNoise(mean=0.0, sigma=0.03),
-    FINAL_NORM
-])
-
-# EMNIST Test / Walidacja
-emnist_test_transform = v2.Compose([
-    v2.ToImage(),
-    v2.ToDtype(torch.uint8, scale=True),
-    v2.Lambda(prepare_emnist_sample),
-    v2.Resize(IMAGE_SIZE, antialias=True),
-    v2.ToDtype(torch.float32, scale=True),
-    FINAL_NORM
-])
-
-# Wycinki CRNN do fazy Hard Mining
-crnn_crop_transform = v2.Compose([
-    *get_base_transforms(grayscale=True),
-    v2.RandomPerspective(distortion_scale=0.2, p=0.5),
-    v2.ElasticTransform(alpha=50.0, sigma=5.0),
-    v2.RandomRotation(degrees=10, fill=0),
-    v2.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.9, 1.1), shear=5, fill=0),
-    FINAL_NORM
-])
-
-def pil_to_numpy(img_pil):
-    """" Konwertuje obraz w formacie PIL (Python Imaging Library) na tablicę NumPy. """
-    return np.array(img_pil, dtype=np.uint8)
 
 
 def get_zone_mapping(encoder):
@@ -413,10 +137,8 @@ def get_zone_mapping(encoder):
         1 - dla pozostałych, domyślnie małych liter (strefa środkowa). """
     num_classes = encoder.get_num_classes()
     mapping = {i: 1 for i in range(num_classes)}
-
-    # Dodajemy interpunkcję, angielskie (łacińskie ?) i polskie litery do odpowiednich stref
-    upper_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789bdfhklt!\"'?:()@#$%^&*ŁŚŹŻĆŃÓ"
-    lower_chars = "gjpqy,.;ąę"
+    upper_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789bdfhkltł!\"'?:()/@#$%^&*ĄĆĘŁŃÓŚŹŻ")
+    lower_chars = set("gjpqy,.;ąę")
 
     for i in range(num_classes):
         char = encoder.decode(i)
@@ -427,127 +149,13 @@ def get_zone_mapping(encoder):
     return mapping
 
 
-def load_phsf_mapping(json_path):
-    """ Zwraca rozszerzone mapowanie znaków zbioru PHSF. """
-    with open(json_path, 'r', encoding='utf-8') as f:
-        phcd_dict = json.load(f)
-
-    mapping = {}
-    for char, idx in phcd_dict.items():
-        mapping[int(idx)] = char
-
-    return mapping
-
-
-class PHSFDataset(Dataset):
-    def __init__(self, npz_path, encoder, transform=None):
-        self.encoder = encoder
-        self.transform = transform
-        self.samples = []
-
-        # Tabela mapowania (przeniesiona do self, aby była dostępna w metodach)
-        self.phsf_mapping = {
-            '0': '0', '1': '1', '2': '2', '3': '3', '4': '4', '5': '5', '6': '6', '7': '7', '8': '8', '9': '9',
-            '10': 'A', '11': 'a', '12': 'B', '13': 'b', '14': 'C', '15': 'c', '16': 'D', '17': 'd', '18': 'E', '19': 'e',
-            '20': 'F', '21': 'f', '22': 'G', '23': 'g', '24': 'H', '25': 'h', '26': 'I', '27': 'i', '28': 'J', '29': 'j',
-            '30': 'K', '31': 'k', '32': 'L', '33': 'l', '34': 'M', '35': 'm', '36': 'N', '37': 'n', '38': 'O', '39': 'o',
-            '40': 'P', '41': 'p', '42': 'Q', '43': 'q', '44': 'R', '45': 'r', '46': 'S', '47': 's', '48': 'T', '49': 't',
-            '50': 'U', '51': 'u', '52': 'V', '53': 'v', '54': 'W', '55': 'w', '56': 'X', '57': 'x', '58': 'Y', '59': 'y',
-            '60': 'Z', '61': 'z', '62': 'Ą', '63': 'ą', '64': 'Ć', '65': 'ć', '66': 'Ę', '67': 'ę', '68': 'Ł', '69': 'ł',
-            '70': 'Ń', '71': 'ń', '72': 'Ó', '73': 'ó', '74': 'Ś', '75': 'ś', '76': 'Ź', '77': 'ź', '78': 'Ż', '79': 'ż',
-            '80': '!', '81': ',', '82': '.', '83': ':', '84': ';', '85': '?', '86': '-', '87': '(', '88': ')'
-        }
-
-        if not os.path.exists(npz_path):
-            print(f"[OSTRZEŻENIE] Brak pliku PHSF: {npz_path}.")
-            return
-
-        print(f"[{now()}] Ładowanie danych PHSF z {npz_path}.")
-        try:
-            data = np.load(npz_path, allow_pickle=True)
-            raw_images = data.get('signs', data.get('images', data.get('arr_0')))
-            raw_labels = data.get('labels', data.get('arr_1'))
-        except Exception as e:
-            print(f"Problem z odczytem archiwum PHSF: {e}")
-            return
-
-        valid_samples = 0
-        skipped = {}
-
-        for img, raw_label in zip(raw_images, raw_labels):
-            label_str = str(raw_label).strip()
-
-            # LOGIKA ROZSTRZYGANIA:
-            # 1. Jeśli jest w mapowaniu (stare dane), pobierz znak.
-            # 2. Jeśli nie ma w mapowaniu, załóż, że to już jest znak (np. 'P').
-            actual_char = self.phsf_mapping.get(label_str, label_str)
-
-            # Pobranie indeksu z encodera
-            label_idx = self.encoder.char_to_idx.get(actual_char)
-            
-            if label_idx is None:
-                skipped[actual_char] = skipped.get(actual_char, 0) + 1
-                continue
-
-            self.samples.append((img, label_idx))
-            valid_samples += 1
-            
-        print(f"[{now()}] PHSF: Załadowano {valid_samples} próbek.")
-        if skipped:
-            print(f"Najczęstsze pominięte: {dict(list(skipped.items())[:5])}")
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        img, label = self.samples[idx]
-
-        # Wymuszenie polaryzacji
-        img = img.astype(np.float32)
-        if np.mean(img) > 127:
-            img = 255.0 - img
-
-        # Konwersja na PIL
-        img_pil = Image.fromarray(img.astype(np.uint8), mode='L')
-
-        if self.transform:
-            img_tensor = self.transform(img_pil)
-        else:
-            img_tensor = (torch.tensor(np.array(img_pil), dtype=torch.float32) / 255.0).unsqueeze(0)
-
-        num_classes = self.encoder.get_num_classes()
-
-        return (
-            img_tensor,
-            torch.tensor(label, dtype=torch.long),
-            torch.tensor(1, dtype=torch.long),            
-            torch.zeros(7, dtype=torch.float32),          
-            torch.zeros(1024, dtype=torch.float32),       
-            torch.tensor(1.0, dtype=torch.float32),       
-            torch.zeros(num_classes, dtype=torch.float32),
-            torch.tensor(0, dtype=torch.long)             
-        )
-      
-
 class CharLabelEncoder:
     """ Klasa odpowiedzialna za konwersję między znakami tekstowymi a ich indeksami.
         Zsynchronizowana 1:1 z architekturą CRNN (brak spacji, ta sama kolejność),
         aby uniknąć katastrofalnego przetasowania indeksów klas podczas fuzji. """
     def __init__(self):
-        # Kolejność musi być taka sama jak z get_full_htr_char_list() w modelu CRNN
-        self.char_list = ['[blank]'] + [
-            '!', '"', "'", '(', ')', ',', '-', '.', '/',
-            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-            ':', ';', '?',
-            'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J',
-            'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T',
-            'U', 'V', 'W', 'X', 'Y', 'Z',
-            'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
-            'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
-            'u', 'v', 'w', 'x', 'y', 'z',
-            'Ó', 'ó', 'Ą', 'ą', 'Ć', 'ć', 'Ę', 'ę', 'Ł', 'ł',
-            'Ń', 'ń', 'Ś', 'ś', 'Ź', 'ź', 'Ż', 'ż'
-        ]
+        """ Tworzy zgodny z CRNN słownik znaków oraz mapowania indeksów w obu kierunkach. """
+        self.char_list = ['[blank]'] + get_unified_htr_char_list()
         self.idx_to_char = {i: c for i, c in enumerate(self.char_list)}
         self.char_to_idx = {c: i for i, c in enumerate(self.char_list)}
 
@@ -561,14 +169,13 @@ class CharLabelEncoder:
 
     def decode(self, idx_seq, ignore_blanks=True):
         """ Dekoduje indeksy na tekst. Obsługuje zarówno pojedyncze liczby, jak i sekwencje. """
-        if isinstance(idx_seq, int):
-            return self.idx_to_char.get(idx_seq, '?')
+        if isinstance(idx_seq, (int, np.integer)) and not isinstance(idx_seq, bool):
+            return self.idx_to_char.get(int(idx_seq), '?')
 
         if isinstance(idx_seq, torch.Tensor):
             if idx_seq.dim() == 0:
                 return self.idx_to_char.get(idx_seq.item(), '?')
             idx_seq = idx_seq.tolist()
-
         res = []
         for i, idx in enumerate(idx_seq):
             char = self.idx_to_char.get(idx, '')
@@ -581,124 +188,663 @@ class CharLabelEncoder:
         return "".join(res)
 
     def get_num_classes(self):
+        """ Zwraca liczbę klas, łącznie z tokenem [blank]. """
         return len(self.char_list)
 
 
-def save_debug_snapshots(model, loader, device, encoder, epoch, prefix="epoch"):
-    """ Pobiera jedną paczkę danych walidacyjnych i generuje siatkę wizualizacji predykcji. """
-    model.eval()
-    try:
-        images, labels, zones, geoms, *rest = next(iter(loader))
-        images = images.to(device)
-        labels = labels.to(device)
-        with torch.no_grad():
-            outputs = model(images)
-            probs = outputs["probs"] if isinstance(outputs, dict) else outputs[0]
-            _, preds = torch.max(probs, 1)
-
-        num_imgs = min(len(images), 16)
-        _, axes = plt.subplots(4, 4, figsize=(10, 10))
-        mean, std = EMNIST_NORM_MEAN, EMNIST_NORM_STD
-
-        for i, ax in enumerate(axes.flatten()):
-            if i >= num_imgs:
-                ax.axis('off')
-                continue
-            img = images[i].cpu().squeeze().numpy()
-            img = (img * std[0]) + mean[0]
-            img = np.clip(img, 0, 1)
-            p = encoder.decode(preds[i])
-            t = encoder.decode(labels[i])
-            color = 'green' if p == t else 'red'
-            ax.imshow(img, cmap='gray')
-            ax.set_title(f"P:{p} T:{t}", color=color, fontweight='bold', fontsize=8)
-            ax.axis('off')
-        plt.tight_layout()
-        plt.savefig(os.path.join(DEBUG_DIR, f"{prefix}_{epoch}_snapshot.png"))
-        plt.close()
-    except StopIteration:
-        print(f"Błąd przy tworzeniu snapshota ({prefix}): brak danych w loaderze.")
-    except FileNotFoundError as e:
-        print(f"Błąd przy tworzeniu snapshota ({prefix}): {e}. Upewnij się, że folder {DEBUG_DIR} istnieje.")
-    except Exception as e:
-        print(f"Błąd przy tworzeniu snapshota ({prefix}): {e}")
+def _fixed_vector(value, size):
+    """ Dopasowuje długość metadanych CRNN, uzupełniając brakujące wartości zerami. """
+    if value is None:
+        return torch.zeros(size, dtype=torch.float32)
+    value = torch.as_tensor(value, dtype=torch.float32).flatten()[:size]
+    return func.pad(value, (0, size - value.numel())) if value.numel() < size else value
 
 
-def visual_test(model, loader, device, encoder, num_images=15):
-    """ Wizualizacja predykcji CapsNet.
-        Wyświetla obraz, przewidziany znak, strefę oraz informację o poprawności. """
-    model.eval()
-    zone_names = ["Upper", "Middle", "Lower"]
+def _clean_and_center_crop(
+    img_uint8: np.ndarray,
+    char_hint: str = None,
+    reject_invalid: bool = False,
+    preserve_line_geometry: bool = False,
+) -> np.ndarray | None:
+    """Czyści wycinek (polaryzacja, główna składowa + diakrytyki, przycięcie) i centruje na płótnie 64x64.
+    Gdy preserve_line_geometry=True (wycinki słów CRNN), zachowuje skalę i położenie pionowe względem wiersza."""
+    empty_ret = None if reject_invalid else np.zeros((64, 64), dtype=np.uint8)
+    if img_uint8 is None or img_uint8.size == 0:
+        return empty_ret
 
-    try:
-        batch = next(iter(loader))
-        inputs, targets, zones, boundaries, *rest = [
-            b.to(device) if torch.is_tensor(b) else b for b in batch
-        ]
-    except Exception as e:
-        print(f"Błąd przy ładowaniu oceny wizualnej: {e}")
-        return
+    # Konwersja obrazu 3-kanałowego do skali szarości i wymuszenie typu uint8 [0, 255]
+    if img_uint8.ndim == 3:
+        img_uint8 = img_uint8[:, :, 0] if img_uint8.shape[2] == 1 else cv.cvtColor(img_uint8, cv.COLOR_BGR2GRAY)
+    if img_uint8.dtype != np.uint8:
+        img_uint8 = np.clip(img_uint8, 0, 255).astype(np.uint8)
+    orig_h, orig_w = img_uint8.shape[:2]
+    if orig_h == 0 or orig_w == 0:
+        return empty_ret
 
-    with torch.no_grad():
-        # Czyste wywołanie wizualne
-        outputs = model(inputs, boundaries=boundaries)
-        
-        classes_norms = outputs["norms"]
-        z_logits = outputs["z_logits"]
+    # Ujednolicenie polaryzacji po medianie ramki (jasny atrament na czarnym tle) i odrzucenie płaskiego obrazu
+    bw_pad = max(1, min(2, orig_h // 8, orig_w // 8))
+    border = np.concatenate([img_uint8[:bw_pad].ravel(), img_uint8[-bw_pad:].ravel(),
+                             img_uint8[:, :bw_pad].ravel(), img_uint8[:, -bw_pad:].ravel()])
+    if float(np.median(border)) > 127.0:
+        img_uint8 = 255 - img_uint8
+    if int(img_uint8.max()) - int(img_uint8.min()) < 15:
+        return empty_ret
 
-        # Predykcja głównego znaku
-        _, preds = torch.max(classes_norms, 1)
+    # Binaryzacja Otsu i wybór centralnej składowej głównej (kara dla oddalonych fragmentów przy krawędziach)
+    _, thresh = cv.threshold(img_uint8, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU)
+    num_labels, labels_cc, stats, _ = cv.connectedComponentsWithStats(thresh, connectivity=8)
+    if num_labels <= 1:
+        return empty_ret
+    cx_img, sigma_x = orig_w * 0.5, max(orig_w * 0.18, 4.5)
+    best_score, idx_main = -1.0, 1
+    for c in range(1, num_labels):
+        x, _, w, _, area = stats[c]
+        dist_x = abs((x + w * 0.5) - cx_img)
+        touches = (x <= 1) or (x + w >= orig_w - 1)
+        pen = 1.0 - 0.7 * float(np.clip((dist_x - orig_w * 0.12) / max(orig_w * 0.25, 1.0), 0.0, 1.0)) if touches else 1.0
+        score = (float(area) ** 0.65) * float(np.exp(-0.5 * (dist_x / sigma_x) ** 2)) * pen
+        if score > best_score:
+            best_score, idx_main = score, c
 
-        # Predykcja strefy
-        if z_logits is not None:
-            _, zone_preds = torch.max(z_logits, 1)
+    # Zachowanie głównego znaku i diakrytyków w pionowym korytarzu; odrzucenie szumu i obcych kresek z boków
+    mx, _, mw, _, marea = stats[idx_main]
+    mcx, corridor = mx + mw * 0.5, max(mw * 1.15, orig_w * 0.34, 10.0)
+    clean_mask = np.where(labels_cc == idx_main, np.uint8(255), np.uint8(0))
+    for c in range(1, num_labels):
+        x, _, w, _, area = stats[c]
+        # Pomijamy główną składową (już dodana) oraz drobny szum (< 1.2% pola głównego znaku)
+        if c == idx_main or area < max(2, int(0.012 * marea)):
+            continue
+        in_corr = abs((x + w * 0.5) - mcx) <= corridor
+        touches = (x <= 1) or (x + w >= orig_w - 1)
+        if not in_corr and (touches or x + w < mx - 2 or x > mx + mw + 2):
+            continue
+        clean_mask[labels_cc == c] = 255
+
+    coords = cv.findNonZero(clean_mask)
+    if coords is None:
+        return empty_ret
+    bx, by, bw, bh = cv.boundingRect(coords)
+
+    # Przycięcie zbyt szerokich wycinków w minimum projekcji pionowej (ochrona przed sklejonymi literami)
+    wide = char_hint in {'M', 'W', 'm', 'w'} or (char_hint is None and preserve_line_geometry)
+    max_asp, crop_asp = (1.75, 1.55) if wide else (1.38, 1.20)
+    if bw / float(max(bh, 1)) > max_asp:
+        tw = max(4, min(bw, int(round(bh * crop_asp))))
+
+        # Symetryczne przycięcie względem środka bboxa, gdy projekcja jest zbyt wąska
+        new_bx = max(0, min(max(0, orig_w - tw), bx + bw // 2 - tw // 2))
+        new_bw = min(orig_w - new_bx, tw)
+        sl, sr = max(2, int(round(bw * 0.25))), min(bw - 2, int(round(bw * 0.75)))
+        if bw >= 6 and sr > sl:
+            # Szukamy najcieńszego miejsca (minimum VPP) w środkowej połowie i zostawiamy część bliższą centrum
+            vpp = np.where(clean_mask[by:by + bh, bx:bx + bw] > 0, img_uint8[by:by + bh, bx:bx + bw], 0).sum(axis=0)
+            cut = sl + int(np.argmin(np.convolve(vpp, (0.25, 0.5, 0.25), mode="same")[sl:sr]))
+            if abs(bx + cut * 0.5 - cx_img) <= abs(bx + (cut + bw) * 0.5 - cx_img):
+                new_bx, new_bw = max(bx, bx + cut - tw), min(tw, cut)
+            else:
+                new_bx, new_bw = bx + cut, min(bw - cut, tw)
+        bx, bw = new_bx, new_bw
+        if bw <= 1 or bh <= 1:
+            return empty_ret
+        # Dopasowanie bboxa do pozostałego atramentu po przycięciu
+        if (sub := cv.findNonZero(clean_mask[by:by + bh, bx:bx + bw])) is not None:
+            sbx, sby, bw, bh = cv.boundingRect(sub)
+            bx, by = bx + sbx, by + sby
+
+    # Odrzucenie pustych, za niskich lub zbyt wąskich wycinków (łagodniejsze progi dla interpunkcji i wąskich znaków)
+    small_punct = {'.', ',', "'", '"', '-', ':', ';'}
+    narrow_chars = {'i', 'l', 'I', '1', '(', ')', '/', '!'}
+    is_punct = char_hint in small_punct
+    if reject_invalid:
+        ink_px = int(np.count_nonzero(clean_mask[by:by + bh, bx:bx + bw]))
+        min_bw = 4 if char_hint in narrow_chars else 7
+        if ink_px < (8 if is_punct else 28):
+            return None
+        if not is_punct and (bh < max(11, int(orig_h * 0.28)) or bw < min_bw
+                             or (char_hint is not None and char_hint not in narrow_chars and bw / float(max(bh, 1)) < 0.20)):
+            return None
+
+    # Wycięcie zamaskowanego znaku i normalizacja jasności atramentu (90. percentyl przed skalowaniem)
+    char_roi = np.where(clean_mask[by:by + bh, bx:bx + bw] > 0, img_uint8[by:by + bh, bx:bx + bw], 0).astype(np.uint8)
+    if char_roi.size == 0:
+        return empty_ret
+    if (active := char_roi[char_roi > 15]).size > 0 and 5.0 < (p90 := float(np.percentile(active, 90))) < 235.0:
+        char_roi = np.clip(char_roi.astype(np.float32) * min(4.0, 240.0 / p90), 0, 255).astype(np.uint8)
+
+    # Dobór skali i pionowego środka (target_cy) względem linii bazowej na płótnie 64x64
+    rel_y, rel_h, rel_wh = (by + bh * 0.5) / orig_h, bh / orig_h, bw / orig_h
+    if preserve_line_geometry and orig_h >= 24:
+        # Wycinki słów CRNN: zachowujemy proporcję wielkości i wysokość znaku w wierszu
+        scale = float(np.clip(min(56.0 / orig_h, 58.0 / max(bw, 1), 58.0 / max(bh, 1)), 0.35, 2.6))
+        target_cy = int(round(rel_y * 64.0))
+    elif is_punct:
+        # Interpunkcja: stały rozmiar i pozycja góra/środek/linia bazowa
+        size, target_cy = {'.': (10.0, 48), ',': (14.0, 51), '-': (18.0, 32), "'": (12.0, 15), '"': (12.0, 15)}.get(char_hint, (36.0, 38))
+        scale = size / float(max(bw, 1) if char_hint == '-' else max(bh, bw, 1))
+    elif char_hint is None and ((rel_h < 0.34 and rel_wh < 0.42) or (rel_h < 0.20 and rel_wh < 0.65)):
+        # Mały znak bez etykiety (prawdopodobna interpunkcja) — pozycjonowanie z obrazu źródłowego
+        scale = float(np.clip(48.0 / orig_h, 0.8, 2.2))
+        target_cy = int(np.clip(round(rel_y * 64.0), 10, 54))
+    else:
+        # Standardowe litery/cyfry z rozróżnieniem wysokości x (małe) i wydłużeń dolnych (g, j, p, q, y, ą, ę)
+        if char_hint in {'a', 'c', 'e', 'm', 'n', 'o', 'r', 's', 'u', 'v', 'w', 'x', 'z', 'ć', 'ń', 'ó', 'ś', 'ź', 'ż'}:
+            t_size, target_cy = 42.0, 34
+        elif char_hint in {'g', 'j', 'p', 'q', 'y', 'ą', 'ę'}:
+            t_size, target_cy = 46.0, 35
         else:
-            zone_preds = torch.zeros(inputs.size(0), dtype=torch.long, device=device)
+            t_size, target_cy = 48.0, 32
+        max_sc = 2.4 if (char_hint in narrow_chars or (bw / max(bh, 1) < 0.35 and rel_h >= 0.4)) else 2.8
+        scale = min(t_size / float(max(bh, bw, 1)), max_sc)
 
-    # Konfiguracja wyświetlania
-    num_to_show = min(num_images, len(inputs))
-    rows = (num_to_show - 1) // 5 + 1
-    plt.figure(figsize=(18, 4 * rows))
+    # Skalowanie (INTER_AREA przy zmniejszaniu, INTER_CUBIC przy powiększaniu) i ochrona cienkich kresek
+    nw, nh = min(64, max(1, int(round(bw * scale)))), min(64, max(1, int(round(bh * scale))))
+    resized = cv.resize(char_roi, (nw, nh), interpolation=(cv.INTER_AREA if scale < 1.0 else cv.INTER_CUBIC))
+    if scale < 0.65 and np.count_nonzero(char_roi > 32) / max(1, char_roi.size) < 0.22:
+        # Delikatne pogrubienie przy silnym zmniejszeniu, żeby cienkie pociągnięcia nie zanikły
+        resized = np.clip(0.5 * resized + 0.5 * cv.dilate(resized, np.ones((2, 2), np.uint8)), 0, 255).astype(np.uint8)
 
-    # Parametry denormalizacji eMNIST
-    mean, std = EMNIST_NORM_MEAN[0], EMNIST_NORM_STD[0]
+    # Wycentrowanie środkiem masy atramentu w poziomie (x=32) i na target_cy w pionie
+    M = cv.moments(resized.astype(np.float32))
+    cx, cy = (int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])) if M["m00"] > 0 else (nw // 2, nh // 2)
+    if preserve_line_geometry and orig_h >= 24:
+        # Zabezpieczenie, aby wycinek nie wyszedł poza pionowe granice płótna
+        target_cy = int(np.clip(target_cy, cy + 1, max(cy + 1, 63 - (nh - cy))))
 
-    for i in range(num_to_show):
-        plt.subplot(rows, 5, i + 1)
+    # Bezpieczne wklejenie na płótno z przycięciem ewentualnych fragmentów poza zakresem [0, 64)
+    y0, x0 = target_cy - cy, 32 - cx
+    dy0, dy1, dx0, dx1 = max(0, y0), min(64, y0 + nh), max(0, x0), min(64, x0 + nw)
+    if dy1 <= dy0 or dx1 <= dx0:
+        return empty_ret
+    sy0, sx0 = max(0, -y0), max(0, -x0)
+    canvas = np.zeros((64, 64), dtype=np.uint8)
+    canvas[dy0:dy1, dx0:dx1] = resized[sy0:sy0 + (dy1 - dy0), sx0:sx0 + (dx1 - dx0)]
 
-        # Denormalizacja do poprawnego wyświetlania grayscale
-        img = inputs[i].cpu().squeeze().numpy()
-        img = (img * std) + mean
-        img = np.clip(img, 0, 1)
-
-        pred_char = encoder.decode(preds[i])
-        true_char = encoder.decode(targets[i])
-        pred_zone = zone_names[zone_preds[i]]
-
-        # Kolor zielony dla trafień, czerwony dla pomyłek
-        color = 'green' if pred_char == true_char else 'red'
-
-        plt.imshow(img, cmap='gray')
-        plt.title(f"P: {pred_char} ({pred_zone})\nT: {true_char}",
-                  color=color, fontweight='bold', fontsize=11)
-        plt.axis('off')
-
-    plt.tight_layout()
-    plt.savefig(os.path.join(DEBUG_DIR, "visual_test_final.png"), dpi=150)
-    plt.close()
+    # Końcowe odrzucenie wycinków, które po normalizacji są zbyt puste lub zbyt ciemne
+    if reject_invalid and (int(np.count_nonzero(canvas > 25)) < (10 if is_punct else 35) or int(canvas.max()) < 80):
+        return None
+    return canvas
 
 
-class HardCharsDataset(Dataset):
-    """ Dataset zoptymalizowany pod kątem oszczędności RAM i szybkości inicjalizacji. """
-    def __init__(self, root_dir, encoder, case_type="hard", transform=None):
+def _normalize_char_canvas(
+    img_uint8: np.ndarray,
+    char_hint: str = None,
+    preserve_line_geometry: bool = False,
+) -> np.ndarray:
+    """ Jedyny wspólny potok normalizacji geometrycznej i rozpiętości kontrastu [5.0, 99.5]
+        dla wszystkich zbiorów treningowych (EMNIST, PURE, PHSF, Punctuation, HARD) oraz inferencji. """
+    canvas_uint8 = _clean_and_center_crop(img_uint8, char_hint=char_hint, preserve_line_geometry=preserve_line_geometry)
+    p_low = float(np.percentile(canvas_uint8, 5.0))
+    p_high = float(np.percentile(canvas_uint8, 99.5))
+    if p_high - p_low > 10.0:
+        canvas_uint8 = np.clip(
+            (canvas_uint8.astype(np.float32) - p_low) * (255.0 / (p_high - p_low)),
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+    return canvas_uint8
+
+
+class EMNISTWithContext(Dataset):
+    """ EMNIST w jednolitym formacie 8-elementowej próbki, z opcjonalnym cache RAM.
+        Kontrakt orientacji: raw_dataset dostarcza surowe, nieprzekształcone EMNIST
+        (transform=None). Transpozycję surowego obrazu wykonujemy dokładnie raz,
+        przed normalizacją geometryczną. runtime_transform dostaje już poprawnie
+        zorientowane płótno 64x64, zarówno przy cache=True, jak i cache=False.
+        W cache przechowujemy wyłącznie gotowe płótna uint8, etykiety oraz strefy. """
+    def __init__(self, raw_dataset, encoder, zone_map=None, runtime_transform=None, *, cache=False):
+        """ Konfiguruje surowe EMNIST, opcjonalny cache oraz wspólne metadane obu trybów. """
+        self.cache = bool(cache)
+        self.encoder = encoder
+        self.zone_map = zone_map or {}
+        self.runtime_transform = runtime_transform
+        self.emnist_mapping = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        # Obsługa zagnieżdżonych Subset; indeksy zawsze wskazują rzeczywisty surowy zbiór.
+        base_ds = raw_dataset
+        indices = np.arange(len(raw_dataset), dtype=np.int64)
+        while isinstance(base_ds, torch.utils.data.Subset):
+            indices = np.asarray(base_ds.indices, dtype=np.int64)[indices]
+            base_ds = base_ds.dataset
+        if getattr(base_ds, "transform", None) is not None or getattr(base_ds, "target_transform", None) is not None:
+            raise ValueError("EMNISTWithContext wymaga surowego zbioru (transform=None, target_transform=None); "
+                             "augmentacje przekaż jawnie przez runtime_transform.")
+
+        # Domyślne wartości kontekstu, granic, jakości i prawdopodobieństw bez danych CRNN.
+        self._default_context = torch.zeros(1024, dtype=torch.float32)
+        self._default_boundaries = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+        self._default_quality = torch.tensor(1.0, dtype=torch.float32)
+        self._empty_probs = torch.zeros(encoder.get_num_classes(), dtype=torch.float32)
+        self._lang_en = torch.tensor(1, dtype=torch.long)
+
+        self.raw_dataset = None if self.cache else raw_dataset
+        self._base_ds = None if self.cache else base_ds
+        self._indices = None if self.cache else indices
+        if self.cache:
+            self.images = np.empty((len(indices), *IMAGE_SIZE), dtype=np.uint8)
+            labels = np.empty(len(indices), dtype=np.int64)
+            for out_idx, src_idx in enumerate(tqdm(indices, desc="Cachowanie EMNIST w RAM", leave=False)):
+                canvas, label = self._canonical_item(base_ds, int(src_idx))
+                self.images[out_idx], labels[out_idx] = canvas, label
+            self.labels = torch.from_numpy(labels)
+            self.zones = torch.tensor([self.zone_map.get(int(lbl), 1) for lbl in labels], dtype=torch.long)
+            tqdm.write(f"[{now()}] EMNIST: Zbuforowano {len(indices)} próbek ({self.images.nbytes / 1024**2:.1f} MB RAM).")
+
+    def _char(self, raw_label):
+        """ Mapuje surową etykietę EMNIST na znak zgodny ze słownikiem. """
+        return self.emnist_mapping[raw_label] if 0 <= raw_label < len(self.emnist_mapping) else "?"
+
+    def _canonical_item(self, dataset, index):
+        """ Odczytuje surowe dane bez augmentacji, także gdy Dataset nie ma pól data/targets. """
+        if getattr(dataset, "data", None) is not None and getattr(dataset, "targets", None) is not None:
+            image, raw_label = dataset.data[index], dataset.targets[index]
+        else:
+            image, raw_label = dataset[index]
+        if isinstance(image, Image.Image):
+            image = np.asarray(image.convert("L"), dtype=np.uint8)
+        elif torch.is_tensor(image):
+            image = image.detach().cpu().numpy()
+        image = np.asarray(image)
+        # Usuń pojedynczy kanał, nie zmieniaj wymiarów przestrzennych.
+        if image.ndim == 3 and image.shape[0] == 1:
+            image = image[0]
+        elif image.ndim == 3 and image.shape[-1] == 1:
+            image = image[..., 0]
+        if image.ndim != 2 or image.size == 0:
+            raise ValueError("Surowa próbka EMNIST musi być niepustym obrazem w skali szarości.")
+        if np.issubdtype(image.dtype, np.floating) and float(image.max()) <= 1.0:
+            image = image * 255.0
+        actual_char = self._char(int(raw_label))
+
+        # Jedyna korekta orientacji: surowy obraz EMNIST -> pionowy znak.
+        raw_u8 = np.clip(image, 0, 255).astype(np.uint8)
+        canvas = _normalize_char_canvas(raw_u8.T, char_hint=actual_char)
+        return canvas, int(self.encoder.char_to_idx.get(actual_char, 0))
+
+    def class_labels(self):
+        """ Zwraca etykiety bez augmentacji i respektuje podzbiory oraz brak atrybutu targets. """
+        if self.cache:
+            return self.labels.detach().cpu().numpy().astype(np.int64)
+        targets = getattr(self._base_ds, "targets", None)
+        if targets is not None:
+            raw = np.asarray(targets, dtype=np.int64)[self._indices]
+        else:
+            raw = [int(self._base_ds[int(i)][1]) for i in self._indices]
+        return np.array([self.encoder.char_to_idx.get(self._char(int(i)), 0) for i in raw], dtype=np.int64)
+
+    def __len__(self) -> int:
+        """ Zwraca liczbę dostępnych próbek w zbiorze. """
+        return len(self.images) if self.cache else len(self._indices)
+
+    def __getitem__(self, idx):
+        """ Zwraca pojedynczą próbkę w ujednoliconym formacie obrazu, etykiety i metadanych. """
+        if self.cache:
+            canvas, label, zone = self.images[idx], self.labels[idx], self.zones[idx]
+        else:
+            canvas, label_idx = self._canonical_item(self._base_ds, int(self._indices[idx]))
+            label = torch.tensor(label_idx, dtype=torch.long)
+            zone = torch.tensor(self.zone_map.get(label_idx, 1), dtype=torch.long)
+
+        # Nie transponujemy ponownie gotowego płótna. Cache i lazy mają identyczne wejście do augmentacji.
+        if self.runtime_transform is not None:
+            image = self.runtime_transform(Image.fromarray(canvas, mode="L"))
+        else:
+            image = FINAL_NORM(torch.from_numpy(canvas.astype(np.float32) / 255.0).unsqueeze(0))
+        return (image, label, zone, self._default_boundaries, self._default_context,
+                self._default_quality, self._empty_probs, self._lang_en)
+
+
+def RAMCachedEMNIST(raw_dataset, encoder, zone_map=None, runtime_transform=None):
+    """ Tworzy wariant EMNIST z cache RAM. """
+    return EMNISTWithContext(raw_dataset, encoder, zone_map, runtime_transform, cache=True)
+
+
+class PHSFDataset(Dataset):
+    """ Dataset PHSF z filtrowaniem i mapowaniem etykiet na indeksy klas w encoderze.
+        Zawiera Polskie znaki diakrytyczne, cyfry, wielkie i małe litery oraz podstawową interpunkcję. """
+    def __init__(self, npz_path, encoder, transform=None, zone_map=None):
+        """ Wczytuje archiwum PHSF, mapuje etykiety, filtruje nieczytelne znaki i przygotowuje metadane. """
+        self.encoder = encoder
+        self.transform = transform
+        self.zone_map = zone_map or {}
+        self.samples = []
+
+        # Stałe tensory pomocnicze tworzone raz w __init__, aby nie alokować ich przy każdej próbce
+        num_classes = self.encoder.get_num_classes()
+        self._empty_bnd = torch.zeros(7, dtype=torch.float32)               # Pusty wektor granic stref z CRNN
+        self._empty_ctx = torch.zeros(1024, dtype=torch.float32)            # Pusty wektor kontekstu słowa z CRNN
+        self._empty_probs = torch.zeros(num_classes, dtype=torch.float32)   # Pusty rozkład prawdopodobieństw z CRNN
+        self._zone_tensors = {
+            0: torch.tensor(0, dtype=torch.long),
+            1: torch.tensor(1, dtype=torch.long),
+            2: torch.tensor(2, dtype=torch.long),
+        }
+        self._default_zone = self._zone_tensors[1]                          # Domyślna strefa geometryczna (fallback)
+        self._default_quality = torch.tensor(1.0, dtype=torch.float32)      # Waga jakości źródła (1.0 dla PHSF)
+        self._lang_pl = torch.tensor(0, dtype=torch.long)                   # Identyfikator języka (0 = polski)
+
+        # Tabela mapowania (przeniesiona do self, aby była dostępna w metodach)
+        self.phsf_mapping = {
+            **{str(i): str(i) for i in range(10)},
+            '10': 'A', '11': 'a', '12': 'B', '13': 'b', '14': 'C', '15': 'c', '16': 'D', '17': 'd', '18': 'E', '19': 'e',
+            '20': 'F', '21': 'f', '22': 'G', '23': 'g', '24': 'H', '25': 'h', '26': 'I', '27': 'i', '28': 'J', '29': 'j',
+            '30': 'K', '31': 'k', '32': 'L', '33': 'l', '34': 'M', '35': 'm', '36': 'N', '37': 'n', '38': 'O', '39': 'o',
+            '40': 'P', '41': 'p', '42': 'Q', '43': 'q', '44': 'R', '45': 'r', '46': 'S', '47': 's', '48': 'T', '49': 't',
+            '50': 'U', '51': 'u', '52': 'V', '53': 'v', '54': 'W', '55': 'w', '56': 'X', '57': 'x', '58': 'Y', '59': 'y',
+            '60': 'Z', '61': 'z', '62': 'Ą', '63': 'ą', '64': 'Ć', '65': 'ć', '66': 'Ę', '67': 'ę', '68': 'Ł', '69': 'ł',
+            '70': 'Ń', '71': 'ń', '72': 'Ó', '73': 'ó', '74': 'Ś', '75': 'ś', '76': 'Ź', '77': 'ź', '78': 'Ż', '79': 'ż',
+            '80': '!', '81': ',', '82': '.', '83': ':', '84': ';', '85': '?', '86': '-', '87': '(', '88': ')'
+        }
+
+        if not os.path.exists(npz_path):
+            tqdm.write(f'Brak pliku PHSF: {npz_path}.')
+            return
+        tqdm.write(f'[{now()}] Ładowanie danych PHSF z {npz_path}.')
+        raw_images, raw_labels = None, None
+        try:
+            with np.load(npz_path, allow_pickle=True) as data:
+                files = set(data.files)
+                raw_images = next((data[k] for k in ('signs', 'images', 'arr_0') if k in files), None)
+                raw_labels = next((data[k] for k in ('labels', 'arr_1') if k in files), None)
+        except Exception as e:
+            tqdm.write(f'Problem z odczytem archiwum PHSF: {e}')
+            return
+
+        if raw_images is None or raw_labels is None:
+            tqdm.write(f'Niekompletne archiwum PHSF (brak obrazów lub etykiet): {npz_path}.')
+            return
+        if raw_labels.ndim == 2 and raw_labels.shape[1] == 1:
+            raw_labels = raw_labels[:, 0]
+        if raw_images.ndim == 0 or raw_labels.ndim != 1 or len(raw_images) != len(raw_labels):
+            tqdm.write(f'Niezgodny kształt danych PHSF ({raw_images.shape} vs {raw_labels.shape}): {npz_path}.')
+            return
+
+        skipped = {}
+        mapped_positions = []
+        mapped_label_indices = []
+
+        # Dopasowujemy etykiety PHSF do rzeczywistych znaków i indeksów klas w encoderze
+        for idx_raw, raw_label in enumerate(raw_labels):
+            label_str = (
+                raw_label.decode('utf-8', errors='replace').strip()
+                if isinstance(raw_label, (bytes, np.bytes_))
+                else str(raw_label).strip()
+            )
+            actual_char = self.phsf_mapping.get(label_str, label_str)
+            label_idx = self.encoder.char_to_idx.get(actual_char)
+            if label_idx is None:
+                skipped[actual_char] = skipped.get(actual_char, 0) + 1
+                continue
+            mapped_positions.append(idx_raw)
+            mapped_label_indices.append(label_idx)
+
+        if not mapped_positions:
+            tqdm.write(f'[{now()}] PHSF: Brak próbek pasujących do encodera.')
+            return
+
+        # Wycinamy wyłącznie obrazy z poprawnymi etykietami przed uruchomieniem filtra jakości
+        mapped_images = (
+            raw_images
+            if len(mapped_positions) == len(raw_images)
+            else raw_images[np.asarray(mapped_positions, dtype=np.int64)]
+        )
+        mapped_labels = np.asarray(mapped_label_indices, dtype=np.int64)
+
+        # Budujemy maskę logiczną próbek do zachowania przez istniejący filtr jakości
+        keep = self.filter_phsf_valid_indices(mapped_images, mapped_labels, self.encoder)
+
+        # Zapisujemy tylko próbki spełniające kryteria czytelności
+        self.samples = [(img, int(lbl)) for img, lbl in zip(mapped_images[keep], mapped_labels[keep])]
+        rejected_cnt = int(len(keep) - np.count_nonzero(keep))
+        tqdm.write(
+            f'[{now()}] PHSF: Załadowano {len(self.samples)} próbek '
+            f'(odrzucono {rejected_cnt} pustych/rozlanych).'
+        )
+        if skipped:
+            tqdm.write(f'Najczęstsze pominięte: {dict(list(skipped.items())[:5])}')
+
+    @staticmethod
+    def filter_phsf_valid_indices(images: np.ndarray, labels: np.ndarray, encoder) -> np.ndarray:
+        """ Wektorowo filtruje puste obrazy, rozlane bloki atramentu
+            oraz nieprawidłowo szerokie znaki w zbiorze PHSF. """
+
+        n, num_cls = len(images), int(encoder.get_num_classes())
+        keep = np.zeros(n, dtype=bool)
+
+        if n == 0 or num_cls <= 0:
+            return keep
+
+        if images.ndim == 4:
+            images = images[..., 0] if images.shape[-1] == 1 else images[:, 0]
+
+        _, h, w = images.shape
+
+        # Dopasowanie etykiet do indeksów klas enkodera
+        if np.issubdtype(labels.dtype, np.integer):
+            lbl_idx = np.where(
+                (labels >= 0) & (labels < num_cls), labels, -1
+            ).astype(np.int64)
+        else:
+            lbl_idx = np.array(
+                [encoder.char_to_idx.get(str(x), -1) for x in labels],
+                dtype=np.int64
+            )
+            lbl_idx[(lbl_idx < 0) | (lbl_idx >= num_cls)] = -1
+
+        # Osobne kryteria dla wąskich znaków i interpunkcji
+        is_narrow = np.array([
+            encoder.decode(i) in {'i', 'l', 'I', '1', '(', ')', '/', '!'}
+            for i in range(num_cls)
+        ] + [False])
+
+        is_punct = np.array([
+            encoder.decode(i) in {'.', ',', "'", '"', '-', ':', ';'}
+            for i in range(num_cls)
+        ] + [False])
+
+        scale = 1.0 if (
+            np.issubdtype(images.dtype, np.floating)
+            and float(np.nanmax(images[:min(1024, n)])) <= 1.5
+        ) else 255.0
+
+        # Przetwarzanie blokowe ograniczające zużycie pamięci RAM
+        for s in range(0, n, 8192):
+            e = min(n, s + 8192)
+            blk = images[s:e].astype(np.float32, copy=True)
+
+            # Ujednolicenie polaryzacji: jasny atrament na ciemnym tle
+            border = np.concatenate([
+                blk[:, 0, :], blk[:, -1, :],
+                blk[:, :, 0], blk[:, :, -1]
+            ], axis=1)
+
+            if (inv := np.median(border, axis=1) > 0.5 * scale).any():
+                blk[inv] = scale - blk[inv]
+
+            # Wyznaczenie maski atramentu i wymiarów znaku
+            ink = blk > 0.16 * scale
+            ink_sum = ink.sum(axis=(1, 2))
+            rh, ch = ink.any(axis=2), ink.any(axis=1)
+            has = rh.any(axis=1)
+
+            bh = np.where(
+                has, h - np.argmax(rh[:, ::-1], axis=1) - np.argmax(rh, axis=1), 0
+            )
+            bw = np.where(
+                has, w - np.argmax(ch[:, ::-1], axis=1) - np.argmax(ch, axis=1), 0
+            )
+
+            pm, nm = is_punct[lbl_idx[s:e]], is_narrow[lbl_idx[s:e]]
+
+            # Filtracja kontrastu, ilości atramentu, wysokości i proporcji znaków
+            keep[s:e] = (
+                ((blk.max(axis=(1, 2)) - blk.min(axis=(1, 2))) >= 0.08 * scale)
+                & (ink_sum >= np.where(pm, 8, 22))
+                & (bh >= np.where(pm, 2, max(8, int(h * 0.28))))
+                & ~((~pm) & (bw >= 6) & (bh >= 8)
+                    & (ink_sum > 0.74 * np.maximum(1, bw * bh)))
+                & ~(nm & (bh >= 10) & (bw > 0.68 * np.maximum(1, bh)))
+            )
+
+        return keep
+
+    def __len__(self) -> int:
+        """ Zwraca liczbę dostępnych próbek w zbiorze. """
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        """ Zwraca pojedynczą próbkę w ujednoliconym formacie obrazu, etykiety i metadanych. """
+        img, label = self.samples[idx]
+        if isinstance(img, Image.Image):
+            raw_arr = np.asarray(img if img.mode == "F" else img.convert("L"))
+        else:
+            raw_arr = np.asarray(img)
+        is_float = np.issubdtype(raw_arr.dtype, np.floating)
+        arr = raw_arr.astype(np.float32, copy=False)
+        if arr.ndim == 3:
+            arr = arr[0] if arr.shape[0] == 1 else arr[..., 0]
+
+        if arr.ndim != 2 or arr.size == 0:
+            canvas = np.zeros((64, 64), dtype=np.uint8)
+        else:
+            arr = np.nan_to_num(arr, nan=0.0, posinf=255.0, neginf=0.0)
+            arr_max = float(arr.max())
+            if is_float and 0.0 < arr_max <= 1.0 + 1e-5:
+                arr *= 255.0
+            canvas = _normalize_char_canvas(np.clip(arr, 0, 255).astype(np.uint8), char_hint=self.encoder.decode(label))
+
+        if self.transform:
+            img_tensor = self.transform(Image.fromarray(canvas, mode='L'))
+        else:
+            img_tensor = FINAL_NORM(torch.from_numpy(canvas.astype(np.float32) / 255.0).unsqueeze(0))
+
+        zone_id = int(self.zone_map.get(int(label), 1))
+        zone_tensor = self._zone_tensors.get(zone_id, self._default_zone)
+
+        return (
+            img_tensor,                                        # 0: Tensor obrazu znaku (1, 64, 64)
+            torch.tensor(label, dtype=torch.long),             # 1: Docelowy indeks klasy znaku
+            zone_tensor,                                       # 2: Strefa geometryczna z zone_map (0/1/2)
+            self._empty_bnd,                                   # 3: Pusty wektor granic stref z CRNN
+            self._empty_ctx,                                   # 4: Pusty wektor kontekstu słowa z CRNN
+            self._default_quality,                             # 5: Waga jakości źródła (1.0 dla PHSF)
+            self._empty_probs,                                 # 6: Pusty rozkład prawdopodobieństw z CRNN
+            self._lang_pl,                                     # 7: Identyfikator języka (0 = polski)
+        )
+
+
+class PunctuationFolderDataset(Dataset):
+    """ Ładuje dodatkowe próbki interpunkcji z katalogu DATA_ROOT_PUNCTUATION
+        (obsługuje nazwy bezpośrednie, sym_<kod_ASCII> oraz aliasy bezpieczne dla Windows)
+        i pozycjonuje ciasne wycinki względem linii bazowej. """
+    PUNCT_ALIASES = {
+        "exclamation": "!", "excl": "!",
+        "quote": '"', "dquote": '"', "double_quote": '"',
+        "apostrophe": "'", "squote": "'", "single_quote": "'",
+        "lparen": "(", "open_paren": "(",
+        "rparen": ")", "close_paren": ")",
+        "comma": ",",
+        "dash": "-", "hyphen": "-", "minus": "-",
+        "dot": ".", "period": ".", "fullstop": ".",
+        "slash": "/", "fslash": "/", "forward_slash": "/",
+        "colon": ":",
+        "semicolon": ";",
+        "question": "?", "qmark": "?",
+    }
+
+    def __init__(self, root_dir, encoder, zone_map=None, transform=None):
+        """ Skanuje katalogi interpunkcji, rozpoznaje aliasy znaków i ustala transformację. """
         self.root_dir = root_dir
         self.encoder = encoder
+        self.zone_map = zone_map or {}
         self.transform = transform
         self.samples = []
 
+        if not root_dir or not os.path.isdir(root_dir):
+            return
+
+        with os.scandir(root_dir) as it_root:
+            for entry in it_root:
+                if not entry.is_dir():
+                    continue
+                folder_name = entry.name
+                label_idx = self.encoder.char_to_idx.get(folder_name)
+                if label_idx is None and folder_name.startswith("sym_"):
+                    try:
+                        sym_char = chr(int(folder_name.split("_", 1)[1]))
+                        label_idx = self.encoder.char_to_idx.get(sym_char)
+                    except (ValueError, IndexError):
+                        label_idx = None
+                if label_idx is None:
+                    alias_char = self.PUNCT_ALIASES.get(folder_name.lower())
+                    if alias_char is not None:
+                        label_idx = self.encoder.char_to_idx.get(alias_char)
+                if label_idx is None:
+                    continue
+
+                with os.scandir(entry.path) as it_files:
+                    for f_entry in it_files:
+                        if f_entry.is_file() and f_entry.name.lower().endswith(('.png', '.jpg', '.jpeg', '.bmp')):
+                            self.samples.append((f_entry.path, label_idx))
+        self.samples.sort(key=lambda x: x[0])
+        if self.samples:
+            tqdm.write(f'[{now()}] PunctuationFolderDataset: Załadowano {len(self.samples)} próbek z {root_dir}.')
+
+    def __len__(self) -> int:
+        """ Zwraca liczbę dostępnych próbek w zbiorze. """
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        # Pobranie ścieżki do pliku obrazu oraz docelowego indeksu klasy ze zbioru interpunkcji
+        """ Zwraca pojedynczą próbkę w ujednoliconym formacie obrazu, etykiety i metadanych. """
+        img_path, label = self.samples[idx]
+
+        # Wczytanie obrazu z dysku bezpośrednio w skali szarości oraz pobranie liczby klas
+        img = cv.imread(img_path, cv.IMREAD_GRAYSCALE)
+        num_classes = self.encoder.get_num_classes()
+
+        if img is None or img.size == 0:
+            # Zabezpieczenie pustym, poprawnie znormalizowanym płótnem z obniżoną wagą jakości
+            img_tensor = FINAL_NORM(torch.zeros((1, 64, 64), dtype=torch.float32))
+            q_weight = 0.25
+        else:
+            # Deterministyczna normalizacja geometrii względem linii bazowej
+            canvas = _normalize_char_canvas(img, char_hint=self.encoder.decode(int(label)), preserve_line_geometry=False)
+
+            # Konwersja do PIL i augmentacja; bez transformacji stosujemy normalizację EMNIST
+            img_pil = Image.fromarray(canvas, mode='L')
+            img_tensor = self.transform(img_pil) if self.transform else FINAL_NORM(
+                torch.from_numpy(canvas.astype(np.float32) / 255.0).unsqueeze(0))
+            q_weight = 1.0
+
+        # Zwrot 8-elementowej krotki zgodnej z kontraktem wejścia CapsNet.
+        return (
+            img_tensor,                                                         # 0: Tensor obrazu znaku (1, 64, 64)
+            torch.tensor(label, dtype=torch.long),                              # 1: Docelowy indeks klasy znaku interpunkcyjnego
+            torch.tensor(self.zone_map.get(int(label), 1), dtype=torch.long),   # 2: Strefa geometryczna pobrana z mapy zone_map
+            torch.zeros(7, dtype=torch.float32),                                # 3: Pusty wektor granic stref z CRNN (brak sekwencji słowa)
+            torch.zeros(1024, dtype=torch.float32),                             # 4: Pusty wektor kontekstu słowa z CRNN
+            torch.tensor(q_weight, dtype=torch.float32),                        # 5: Waga jakości źródła (1.0 dla czystych, 0.25 dla uszkodzonych)
+            torch.zeros(num_classes, dtype=torch.float32),                      # 6: Pusty rozkład prawdopodobieństw z CRNN
+            torch.tensor(2, dtype=torch.long),                                  # 7: Identyfikator języka (2 = interpunkcja neutralna językowo)
+        )
+    
+
+class HardCharsDataset(Dataset):
+    """ Dataset zoptymalizowany pod kątem oszczędności RAM i szybkości inicjalizacji. """
+    def __init__(self, root_dir, encoder, case_type="hard", transform=None, zone_map=None, prevalidated_samples=None):
+        """ Skanuje wycinki CRNN, odrzuca uszkodzone obrazy i przygotowuje listę próbek. """
+        self.root_dir = root_dir
+        self.encoder = encoder
+        self.case_type = case_type
+        self.transform = transform
+        self.zone_map = zone_map
+        if prevalidated_samples is not None:
+            self.samples = list(prevalidated_samples)
+            return
+        self.samples = []
         # Weryfikacja istnienia katalogu
-        if not os.path.exists(root_dir):
-            print(f"[{now()}] Ścieżka {root_dir} nie istnieje.")
+        if not os.path.isdir(root_dir):
+            tqdm.write(f'[{now()}] Ścieżka {root_dir} nie istnieje.')
             return
 
         # Wczytywanie próbek z katalogu, z uwzględnieniem podkatalogów dla znaków i typów przypadków
@@ -707,7 +853,6 @@ class HardCharsDataset(Dataset):
                 if not entry.is_dir():
                     continue
                 char_folder = entry.name
-
                 label_idx = self.encoder.char_to_idx.get(char_folder)
                 if label_idx is None and char_folder.endswith("_cap"):
                     label_idx = self.encoder.char_to_idx.get(char_folder[:-4])
@@ -720,7 +865,6 @@ class HardCharsDataset(Dataset):
 
                 if label_idx is None:
                     continue
-
                 target_path = os.path.join(entry.path, case_type)
                 if not os.path.isdir(target_path):
                     continue
@@ -728,469 +872,334 @@ class HardCharsDataset(Dataset):
                 # Obsługa plików obrazów i odpowiadających im plików .npz
                 with os.scandir(target_path) as it_target:
                     for f_entry in it_target:
-                        if f_entry.name.lower().endswith(('.png', '.jpg')):
+                        if f_entry.is_file() and f_entry.name.lower().endswith(('.png', '.jpg')):
                             img_path = f_entry.path
                             npy_path = os.path.splitext(img_path)[0] + ".npz"
                             self.samples.append((img_path, npy_path, label_idx))
-        
-        # Determinetyczne sortowanie usuwa błędy losowego podziału train/val
-        self.samples.sort(key=lambda x: x[0])
-        print(f"[{now()}] Załadowano {len(self.samples)} próbek ze zbioru {case_type.upper()}.")
 
-    def __len__(self):
+        # Deterministyczne sortowanie usuwa błędy losowego podziału train/val
+        self.samples.sort(key=lambda x: x[0])
+
+        # Odrzucenie pustych, rozmytych lub uszkodzonych wycinków przed podziałem train/val
+        valid_samples = []
+        rejected_cnt = 0
+        for img_path, npy_path, label_idx in self.samples:
+            raw_img = cv.imread(img_path, cv.IMREAD_GRAYSCALE)
+            if raw_img is None or raw_img.size == 0:
+                rejected_cnt += 1
+                continue
+            gt_char = self.encoder.decode(int(label_idx))
+            checked = _clean_and_center_crop(
+                raw_img,
+                char_hint=gt_char,
+                reject_invalid=True,
+                preserve_line_geometry=True,
+            )
+            if checked is None:
+                rejected_cnt += 1
+                continue
+            valid_samples.append((img_path, npy_path, label_idx))
+        self.samples = valid_samples
+        tqdm.write(
+            f'[{now()}] Załadowano {len(self.samples)} czytelnych próbek ze zbioru {case_type.upper()} '
+            f'(odrzucono {rejected_cnt} pustych/uszkodzonych wycinków).'
+        )
+
+    def __len__(self) -> int:
+        """ Zwraca liczbę dostępnych próbek w zbiorze. """
         return len(self.samples)
 
     def __getitem__(self, idx):
-        num_samples = len(self.samples)
-        img_path, npy_path, label = self.samples[idx]
-        img = cv.imread(img_path, cv.IMREAD_GRAYSCALE)
+        """ Zwraca pojedynczą próbkę w ujednoliconym formacie obrazu, etykiety i metadanych. """
+        sample = self.samples[idx]
+        num_classes = self.encoder.get_num_classes()
+        # Inicjalizacja zmiennych metadanych dla próbki
+        raw_boundaries = raw_context = raw_probs = zone_val = None
+        lang_id_int = 0
 
-        # Pomijamy uszkodzone pliki zamiast zwracać etykietę -1 (która zawijałaby się na ostatnią klasę)
-        if img is None:
-            for offset in range(1, num_samples):
-                alt_idx = (idx + offset) % num_samples
-                img_path, npy_path, label = self.samples[alt_idx]
-                img = cv.imread(img_path, cv.IMREAD_GRAYSCALE)
-                if img is not None:
-                    break
-
-        num_classes = len(self.encoder.char_to_idx)
-        if img is None:
+        def _read_meta(src):
+            """ Funkcja pomocnicza do odczytu metadanych z pliku .npz lub słownika. """
+            raw_lang = src.get("lang_id")
+            raw_zone = src.get("zone")
+            lang_arr = np.asarray(raw_lang).reshape(-1) if raw_lang is not None else None
+            zone_arr = np.asarray(raw_zone).reshape(-1) if raw_zone is not None else None
             return (
-                torch.zeros((1, 64, 64), dtype=torch.float32),
-                torch.tensor(0, dtype=torch.long),
-                torch.tensor(1, dtype=torch.long),
-                torch.zeros(7, dtype=torch.float32),
-                torch.zeros(1024, dtype=torch.float32),
-                torch.tensor(0.0, dtype=torch.float32),
-                torch.zeros(num_classes, dtype=torch.float32),
-                torch.tensor(0, dtype=torch.long),
+                src.get("boundaries"),
+                src["context_vec"] if "context_vec" in src else src.get("context"),
+                src["crnn_probs"] if "crnn_probs" in src else src.get("probs"),
+                int(lang_arr[0]) if lang_arr is not None and lang_arr.size else 0,
+                int(zone_arr[0]) if zone_arr is not None and zone_arr.size else None,
             )
 
-        char_str = self.encoder.decode(label)
+        # Dataset sam tworzy trójki (ścieżka obrazu, ścieżka .npz, etykieta).
+        # Metadane opcjonalnego pliku .npz nadal mogą używać starych nazw kluczy.
+        img_path, npy_path, label_raw = sample
+        label_int = int(label_raw)
+        if os.path.exists(npy_path):
+            try:
+                with np.load(npy_path, allow_pickle=False) as meta:
+                    raw_boundaries, raw_context, raw_probs, lang_id_int, zone_val = _read_meta(meta)
+            except Exception:
+                pass
 
-        # Czyszczenie fragmentów sąsiednich liter na krawędziach i centrowanie COM na 64x64
-        canvas_uint8 = _clean_and_center_crop(img, char_hint=char_str)
-        img_float = canvas_uint8.astype(np.float32) / 255.0
-
-        try:
-            data = np.load(npy_path, allow_pickle=True)
-            data_dict = data.item() if hasattr(data, "item") else dict(data)
-        except Exception:
-            data_dict = {}
-
-        raw_ctx = np.asarray(
-            data_dict.get("context_vector", np.zeros(1024)), dtype=np.float32
-        ).reshape(-1)
-        if raw_ctx.shape[0] != 1024:
-            padded_ctx = np.zeros(1024, dtype=np.float32)
-            min_ctx = min(raw_ctx.shape[0], 1024)
-            padded_ctx[:min_ctx] = raw_ctx[:min_ctx]
-            context_vec = torch.from_numpy(padded_ctx)
+        # Wyznaczenie strefy geometrycznej znaku
+        if zone_val is not None:
+            zone_int = int(zone_val)
+        elif isinstance(self.zone_map, dict):
+            zone_int = int(self.zone_map.get(label_int, 1))
         else:
-            context_vec = torch.from_numpy(raw_ctx.copy())
+            zone_int = 1
 
-        crnn_probs_raw = np.asarray(
-            data_dict.get("crnn_probs", np.zeros(num_classes)), dtype=np.float32
-        ).reshape(-1)
-        if crnn_probs_raw.shape[0] != num_classes:
-            padded_probs = np.zeros(num_classes, dtype=np.float32)
-            min_len = min(crnn_probs_raw.shape[0], num_classes)
-            padded_probs[:min_len] = crnn_probs_raw[:min_len]
-            crnn_probs = torch.from_numpy(padded_probs)
+        # Rzutowanie metadanych na tensory o stałych wymiarach, aby uniknąć problemów z różnymi rozmiarami wejść w CRNN
+        boundaries_t = _fixed_vector(raw_boundaries, 7)
+        context_t = _fixed_vector(raw_context, 1024)
+        probs_t = _fixed_vector(raw_probs, num_classes)
+
+        # Wyliczenie realnej wagi jakości próbki na podstawie typu zbioru (pure vs hard_case) oraz rozkładu CRNN
+        probs_sum = float(probs_t.sum().item())
+        has_valid_probs = (probs_sum > 0.1) and (0 <= label_int < num_classes)
+        case_lower = str(self.case_type).lower()
+
+        # Dla znaków PURE dodatkowo przekazujemy wagę jakości w zależności od pewności CRNN
+        if case_lower == "pure":
+            if has_valid_probs:
+                p_true = float(probs_t[label_int].item())
+                q_weight = float(np.clip(0.85 + 0.15 * p_true, 0.85, 1.0))
+            else:
+                q_weight = 0.95
+        # Dla znaków HARD waga jakości jest obniżana w zależności od marginesu błędu CRNN
         else:
-            crnn_probs = torch.from_numpy(crnn_probs_raw.copy())
+            if has_valid_probs:
+                p_true = float(probs_t[label_int].item())
+                p_max = float(probs_t.max().item())
+                wrong_margin = max(0.0, p_max - p_true)
+                q_weight = float(np.clip(0.85 - 0.40 * wrong_margin, 0.45, 0.85))
+            else:
+                q_weight = 0.65
 
-        if self.transform:
-            img_pil = Image.fromarray(canvas_uint8, mode="L")
-            img_tensor = self.transform(img_pil)
+        # Wczytanie obrazu z dysku i normalizacja spójna 1:1 z walidacją z __init__ oraz zbiorami PHSF/Punctuation
+        img = cv.imread(img_path, cv.IMREAD_GRAYSCALE) if img_path else None
+        if img is None or img.size == 0:
+            # Zastępczy pusty obraz oznaczamy niższą wagą jakości.
+            img_tensor = FINAL_NORM(torch.zeros((1, 64, 64), dtype=torch.float32))
+            q_weight = 0.25
         else:
-            img_tensor = torch.from_numpy(img_float).unsqueeze(0)
-
-        lang_id = 0 if ("PHSF" in img_path or "pl_line" in img_path) else 1
-        source_quality_weight = torch.tensor(0.7, dtype=torch.float32)
+            # Normalizacja z zachowaniem geometrii linii bazowej i skali znaku.
+            canvas = _normalize_char_canvas(img, char_hint=self.encoder.decode(label_int), preserve_line_geometry=True)
+            img_tensor = self.transform(Image.fromarray(canvas, mode="L")) if self.transform else FINAL_NORM(
+                torch.from_numpy(canvas.astype(np.float32) / 255.0).unsqueeze(0))
 
         return (
             img_tensor,
-            torch.tensor(label, dtype=torch.long),
-            torch.tensor(1, dtype=torch.long),
-            torch.zeros(7, dtype=torch.float32),
-            context_vec,
-            source_quality_weight,
-            crnn_probs,
-            torch.tensor(lang_id, dtype=torch.long),
+            torch.tensor(label_int, dtype=torch.long),
+            torch.tensor(zone_int, dtype=torch.long),
+            boundaries_t,
+            context_t,
+            torch.tensor(q_weight, dtype=torch.float32),
+            probs_t,
+            torch.tensor(lang_id_int, dtype=torch.long),
         )
-    
+
 
 def squash(x, dim=-1):
-        """ Nieliniowość 'Squashing' specyficzna dla sieci kapsułkowych.
-            Działa jak funkcja normalizująca, która:
-            1. Skaluje długość krótkich wektorów do bliskiej 0 (brak pewności).
-            2. Skaluje długość długich wektorów do bliskiej 1 (wysoka pewność).
-            3. Zachowuje kierunek wektora (to kluczowe, bo kierunek koduje cechy znaku, np. rotację). """
-        squared_norm = (x ** 2).sum(dim=dim, keepdim=True)
-        norm = torch.sqrt(squared_norm + 1e-8)
-        scale = squared_norm / (1 + squared_norm)
-        return scale * (x / norm)
+    """ Nieliniowość 'Squashing' specyficzna dla sieci kapsułkowych.
+        Działa jak funkcja normalizująca, która:
+        1. Skaluje długość krótkich wektorów do bliskiej 0 (brak pewności).
+        2. Skaluje długość długich wektorów do bliskiej 1 (wysoka pewność).
+        3. Zachowuje kierunek wektora (to kluczowe, bo kierunek koduje cechy znaku, np. rotację). """
+    # Definiujemy x_f, czyli tensor wejściowy w precyzyjniejszym typie obliczeniowym, aby uniknąć problemów z precyzją przy float16/bfloat16
+    out_dtype = x.dtype
+    work_dtype = torch.float32 if out_dtype in (torch.float16, torch.bfloat16) else out_dtype
+    x_f = x.to(dtype=work_dtype)
+
+    # Obliczamy normę wektora wzdłuż wymiaru kapsułkowego, dodając małą wartość epsilon, aby uniknąć dzielenia przez zero
+    squared_norm = (x_f ** 2).sum(dim=dim, keepdim=True)
+    norm = torch.sqrt(squared_norm + 1e-8)
+    scale = squared_norm / (1.0 + squared_norm)
+
+    # Zwracamy tensor wyjściowy w oryginalnym typie danych, skalując go zgodnie z nieliniowością squash
+    out = scale * (x_f / norm)
+    return out.to(dtype=out_dtype)
 
 
 class PrimaryCaps(nn.Module):
     """ Warstwa Primary Capsules. Konwertuje cechy splotowe na wektory, wzbogacając je o mapy współrzędnych X i Y
         w celu zachowania informacji o położeniu przestrzennym. """
     def __init__(self, in_channels=256, out_channels=32, dim_caps=8, kernel_size=5, stride=2):
+        """ Konfiguruje konwolucję kapsuł pierwotnych oraz liczbę i wymiar kapsuł. """
         super(PrimaryCaps, self).__init__()
-        # Dodajemy + 2 do in_channels, bo w forward robimy torch.cat ze współrzędnymi
         self.conv2d = nn.Conv2d(
             in_channels=in_channels + 2,
             out_channels=out_channels * dim_caps,
             kernel_size=kernel_size,
-            stride=stride
+            stride=stride,
+            bias=False
         )
+        self.bn = nn.BatchNorm2d(out_channels * dim_caps)
         self.dim_caps = dim_caps
 
     def forward(self, x):
+        """ Wyznacza wektory kapsuł pierwotnych i stosuje nieliniowość squash. """
         batch_size, _, h, w = x.size()
-
-        # Tworzenie mapy współrzędnych
-        grid_x = torch.linspace(-1, 1, w, device=x.device)
-        grid_y = torch.linspace(-1, 1, h, device=x.device)
+        grid_x = torch.linspace(-1, 1, w, device=x.device, dtype=x.dtype)
+        grid_y = torch.linspace(-1, 1, h, device=x.device, dtype=x.dtype)
         mesh_y, mesh_x = torch.meshgrid(grid_y, grid_x, indexing='ij')
-
-        # Rozszerzanie do wymiarów batcha
-        coords = torch.stack([mesh_x, mesh_y], dim=0)
-        coords = coords.unsqueeze(0).repeat(batch_size, 1, 1, 1)
-
+        coords = torch.stack([mesh_x, mesh_y], dim=0).unsqueeze(0).expand(batch_size, -1, -1, -1)
         x = torch.cat([x, coords], dim=1)
-        outputs = self.conv2d(x)
+        outputs = self.bn(self.conv2d(x))
+        h_out, w_out = outputs.shape[2], outputs.shape[3]
+        outputs = outputs.view(batch_size, -1, self.dim_caps, h_out, w_out)
+        outputs = outputs.permute(0, 1, 3, 4, 2).contiguous()
         outputs = outputs.view(batch_size, -1, self.dim_caps)
 
         return squash(outputs)
 
 
-class SEBlock(nn.Module):
-    """ Squeeze-and-Excitation Block — selekcja istotnych kanałów. """
-    def __init__(self, channels, reduction=16):
-        super(SEBlock, self).__init__()
-        self.fc = nn.Sequential(
-            nn.Linear(channels, channels // reduction, bias=False),
-            nn.PReLU(channels // reduction),
-            nn.Linear(channels // reduction, channels, bias=False),
-            nn.Sigmoid()
-        )
-
-    def forward(self, x):
-        b, c, _, _ = x.size()
-        y = torch.mean(x, dim=(2, 3))
-        y = self.fc(y).view(b, c, 1, 1)
-        return x * y.expand_as(x)
-
-
-class ResidualBlock(nn.Module):
-    """ Blok rezydualny zintegrowany z modułem SE. Łączy ekstrakcję cech przez sploty z uwagą kanałową,
-        wykorzystując połączenie skrótowe dla lepszej propagacji gradientu. """
-    def __init__(self, in_channels, out_channels, stride=1):
-        super(ResidualBlock, self).__init__()
-        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False)
-        self.bn1 = nn.BatchNorm2d(out_channels)
-        self.prelu1 = nn.PReLU(out_channels)
-        
-        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn2 = nn.BatchNorm2d(out_channels)
-        self.se = SEBlock(out_channels)
-        
-        self.prelu2 = nn.PReLU(out_channels)
-        
-        self.shortcut = nn.Sequential()
-        if stride != 1 or in_channels != out_channels:
-            self.shortcut = nn.Sequential(
-                nn.Conv2d(in_channels, out_channels, kernel_size=1, stride=stride, bias=False),
-                nn.BatchNorm2d(out_channels)
-            )
-
-    def forward(self, x):
-        identity = self.shortcut(x)
-        
-        out = self.prelu1(self.bn1(self.conv1(x)))
-        out = self.bn2(self.conv2(out))
-        out = self.se(out)
-        
-        # Używamy zwykłego dodawania, które tworzy nowy tensor
-        out = out + identity
-        return self.prelu2(out)
-
-
-class SpatialAttention(nn.Module):
-    """ Pomaga sieci CapsNet skupić się na istotnych morfologicznie częściach znaku, ignorując szum tła. """
-    def __init__(self, kernel_size=7):
-        super(SpatialAttention, self).__init__()
-        self.conv = nn.Conv2d(2, 1, kernel_size, padding=kernel_size // 2, bias=False)
-        self.sigmoid = nn.Sigmoid()
-
-    def forward(self, x):
-        avg_out = torch.mean(x, dim=1, keepdim=True)
-        max_out, _ = torch.max(x, dim=1, keepdim=True)
-        res = torch.cat([avg_out, max_out], dim=1)
-        res = self.conv(res)
-        mask = self.sigmoid(res)
-        # Zwracamy wynik i maskę atencji
-        return x * mask, mask
-
-
 class AttentionRouting(nn.Module):
-    """ Attention-based Capsule Routing z wyuczalnymi projekcjami. """
+    """ Iteracyjny routing kapsułkowy z wyuczalnym mechanizmem uwagi i rywalizacją między klasami. """
     def __init__(self, dim_caps=32):
+        """ Inicjalizuje parametry routingu opartego na mechanizmie uwagi. """
         super().__init__()
         self.scale = (dim_caps ** 0.5)
-        # Dodajemy wagi uczące się relacji!
         self.W_q = nn.Linear(dim_caps, dim_caps, bias=False)
         self.W_k = nn.Linear(dim_caps, dim_caps, bias=False)
 
-    def forward(self, u_hat, num_iterations=None):
-        # Kontekst bazowy
-        context = u_hat.mean(dim=1, keepdim=True)
-        
-        # Generujemy Query i Key
-        Q = self.W_q(context)
+    def forward(self, u_hat, num_iterations=3):
+        """ Agreguje głosy kapsuł według iteracyjnej uwagi i zwraca kapsuły klas. """
+        iterations = 3 if (num_iterations is None or num_iterations < 1) else int(num_iterations)
+        # Projekcja kluczy dla kapsuł pierwotnych
         K = self.W_k(u_hat)
-        
-        # Iloczyn skalarny na wyuczalnych cechach
-        scores = (Q * K).sum(dim=-1, keepdim=True) / self.scale
+        # Wstępny rozkład zgodności z kontekstu globalnego kapsuł pierwotnych
+        context = u_hat.mean(dim=1, keepdim=True)
+        Q_init = self.W_q(context)
+        b_ij = (Q_init * K).sum(dim=-1, keepdim=True) / self.scale
 
-        c_ij = torch.softmax(scores, dim=2)
-        s_j = (c_ij * u_hat).sum(dim=1, keepdim=False)
+        for it in range(iterations):
+            # Konkurencyjny softmax po wymiarze klas, aby każda kapsuła pierwotna głosowała między znakami
+            c_ij = torch.softmax(b_ij, dim=2)
+            s_j = (c_ij * u_hat).sum(dim=1, keepdim=False)
+            # Aktualizacja zgodności dla kolejnych iteracji
+            if it < iterations - 1:
+                v_j = squash(s_j, dim=-1)
+                Q = self.W_q(v_j).unsqueeze(1)
+                b_ij = b_ij + (Q * K).sum(dim=-1, keepdim=True) / self.scale
 
         return s_j
-    
+
 
 class DeformableBlock(nn.Module):
     """ Blok z konwolucją deformowalną. Uczy się przesunięć, aby dopasować siatkę do krzywizny znaku. """
     def __init__(self, in_channels, out_channels, stride=1):
+        """ Konfiguruje konwolucję deformowalną oraz predykcję przesunięć siatki próbkowania. """
         super(DeformableBlock, self).__init__()
         # Warstwa przewidująca przesunięcia pikseli
         self.offset_conv = nn.Conv2d(in_channels, 2 * 3 * 3, kernel_size=3, padding=1, stride=stride)
-
         # Właściwa konwolucja deformowalna
         self.dcn = DeformConv2d(in_channels, out_channels, kernel_size=3, padding=1, stride=stride)
-
         self.bn = nn.InstanceNorm2d(out_channels, affine=True)
         self.prelu = nn.PReLU(out_channels)
 
     def forward(self, x):
+        """ Wyznacza przesunięcia lokalne i oblicza deformowalne mapy cech. """
         offsets = self.offset_conv(x)
         out = self.dcn(x, offsets)
         out = self.bn(out)
         return self.prelu(out)
 
 
-class DualAttentionBlock(nn.Module):
-    """ Moduł podwójnej uwagi (Channel oraz Spatial) do selekcji cech przed wektoryzacją. """
-    def __init__(self, channels, reduction=16):
+class SpatialAttention(nn.Module):
+    """ Wzmacnia istotne obszary przestrzenne mapy cech i tłumi tło oraz artefakty
+        niedokładnego wycięcia znaku. """
+    def __init__(self, kernel_size=7):
+        """ Inicjalizuje konwolucję generującą przestrzenną maskę uwagi. """
         super().__init__()
-        # Uwaga kanałowa z zabezpieczeniem przed spadkiem liczby kanałów poniżej 1 w warstwach wąskich
-        mid_channels = max(1, channels // reduction)
-
-        self.channel_attention = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(in_channels=channels, out_channels=mid_channels, kernel_size=1, bias=False),
-            nn.ReLU(inplace=False),
-            nn.Conv2d(in_channels=mid_channels, out_channels=channels, kernel_size=1, bias=False),
-            nn.Sigmoid()
-        )
-
-        # Uwaga przestrzenna
-        self.spatial_attention = nn.Sequential(
-            nn.Conv2d(in_channels=2, out_channels=1, kernel_size=7, padding=3, bias=False),
-            nn.Sigmoid()
+        self.conv = nn.Conv2d(
+            2, 1, kernel_size,
+            padding=kernel_size // 2, bias=False
         )
 
     def forward(self, x):
-        # Aplikacja uwagi kanałowej
-        x_ca = x * self.channel_attention(x)
-
-        # Wyciągnięcie zagęszczonych cech do uwagi przestrzennej
-        max_pool, _ = torch.max(x_ca, dim=1, keepdim=True)
-        avg_pool = torch.mean(x_ca, dim=1, keepdim=True)
-        spatial_in = torch.cat([max_pool, avg_pool], dim=1)
-
-        # Aplikacja uwagi przestrzennej
-        x_out = x_ca * self.spatial_attention(spatial_in)
-        return x_out
-
-class GVFBalloonFilter(nn.Module):
-    """ Moduł rekonstrukcji uszkodzonych znaków wykorzystujący fizykę aktywnych konturów. Dopełnia niedociągnięte
-        pociągnięcia, co jest ważne dla CapsNet, analizującego cechy geometryczne, przypisując je do konkretnych kapsułek
-        reprezentujących parametry instancji. Zapewnia to spójność topologiczną znaku, nawet w przypadku silnej
-        degradacji lub przerwania ciągłości pociągnięć na obrazie wejściowym. """
-    def __init__(self, iterations=5, mu=0.1, balloon_force=0.05):
-        super().__init__()
-        self.iterations = iterations
-        self.mu = mu
-        self.kappa = balloon_force
-
-        # Filtry Sobela do wyliczania gradientów krawędzi
-        sobel_x = torch.tensor([[-1., 0., 1.], [-2., 0., 2.], [-1., 0., 1.]]).view(1, 1, 3, 3)
-        sobel_y = torch.tensor([[-1., -2., -1.], [0., 0., 0.], [1., 2., 1.]]).view(1, 1, 3, 3)
-        self.register_buffer('sobel_x', sobel_x)
-        self.register_buffer('sobel_y', sobel_y)
-
-        # Operator Laplace'a do wygładzania pola sił (dyfuzja)
-        laplacian = torch.tensor([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]]).view(1, 1, 3, 3)
-        self.register_buffer('laplacian', laplacian)
-
-    def forward(self, x):
-        with torch.no_grad():
-
-            # Obliczenie mapy krawędzi i ich siły
-            fx = func.conv2d(x, self.sobel_x, padding=1)
-            fy = func.conv2d(x, self.sobel_y, padding=1)
-            f_mag_sq = fx**2 + fy**2
-
-            # Inicjalizacja wektorów pola sił GVF
-            u = torch.zeros_like(x)
-            v_vec = torch.zeros_like(x)
-
-            # Iteracyjna propagacja wektorów gradientu
-            for _ in range(self.iterations):
-                u_lap = func.conv2d(u, self.laplacian, padding=1)
-                v_lap = func.conv2d(v_vec, self.laplacian, padding=1)
-
-                u = u + self.mu * u_lap - f_mag_sq * (u - fx)
-                v_vec = v_vec + self.mu * v_lap - f_mag_sq * (v_vec - fy)
-
-            # Obliczenie dywergencji pola GVF
-            div = func.conv2d(u, self.sobel_x, padding=1) + func.conv2d(v_vec, self.sobel_y, padding=1)
-
-            # Aplikacja Siły Balonu
-            restored = x + self.kappa * torch.sign(div) * (1.0 - f_mag_sq)
-
-        # Ograniczenie wartości tensorów powraca do grafu głównego
-        return torch.clamp(restored, min=x.min(), max=x.max())
-
-
-class FastMorphologyFilter(nn.Module):
-    """ Błyskawiczny zamiennik GVF. Domyka przerwane pociągnięcia atramentu używając MaxPool2d. """
-    def __init__(self, kernel_size=3):
-        super().__init__()
-        # Dylatacja (pogrubienie jasnych pikseli, czyli w naszym odwróconym obrazie - atramentu)
-        self.dilate = nn.MaxPool2d(kernel_size, stride=1, padding=kernel_size // 2)
-
-    def forward(self, x):
-        #  Dylatacja, żeby połączyć przerwane linie
-        dilated = self.dilate(x)
-
-        # Lekkie wygładzenie krawędzi
-        smoothed = func.avg_pool2d(dilated, kernel_size=3, stride=1, padding=1)
-        out = x * 0.7 + smoothed * 0.3
-
-        # Przekazanie wartości wyjściowych w zakresie oryginalnego wejścia, aby nie wprowadzać artefaktów
-        x_min = x.amin(dim=(1, 2, 3), keepdim=True)
-        x_max = x.amax(dim=(1, 2, 3), keepdim=True)
-        return torch.clamp(out, min=x_min, max=x_max)
-
-
-class AffineSTN(nn.Module):
-    """ Lekki moduł afiniczny dedykowany dla pojedynczych wyciętych znaków. """
-    def __init__(self, in_channels=1, input_size=64):
-        super(AffineSTN, self).__init__()
-
-        # Prosta sieć lokalizująca
-        self.loc_net = nn.Sequential(
-            nn.Conv2d(in_channels, 32, kernel_size=3, padding=1),
-            nn.ReLU(False),
-            nn.MaxPool2d(2, stride=2),
-            nn.Conv2d(32, 32, kernel_size=3, padding=1),
-            nn.ReLU(False),
-            nn.MaxPool2d(2, stride=2),
-            nn.Flatten(),
-            # Uodpornienie: 32 kanały * (64//4) * (64//4) = 32 * 16 * 16 = 8192
-            nn.Linear(8192, 64),
-            nn.ReLU(False)
+        """ Wyznacza maskę uwagi na podstawie średniej i maksymalnej aktywacji wzdłuż kanałów. """
+        avg_pool = x.mean(dim=1, keepdim=True)
+        max_pool = x.amax(dim=1, keepdim=True)
+        attention = torch.sigmoid(
+            self.conv(torch.cat([avg_pool, max_pool], dim=1))
         )
-
-        # Regresor parametrów afinicznych
-        self.fc_loc = nn.Linear(64, 6)
-
-        # Inicjalizacja tożsamościowa — STN na starcie nie zmienia obrazu
-        self.fc_loc.weight.data.zero_()
-        self.fc_loc.bias.data.copy_(torch.tensor([1, 0, 0, 0, 1, 0], dtype=torch.float))
-
-    def forward(self, x):
-        xs = self.loc_net(x)
-        theta = self.fc_loc(xs).view(-1, 2, 3)
-
-        # Opcjonalne zabezpieczenie przed ekstremalnym skalowaniem pojedynczej litery
-        theta[:, 0, 0] = torch.clamp(theta[:, 0, 0], min=0.7, max=1.3)
-        theta[:, 1, 1] = torch.clamp(theta[:, 1, 1], min=0.7, max=1.3)
-
-        grid = func.affine_grid(theta, x.size(), align_corners=False)
-        x_transformed = func.grid_sample(x, grid, align_corners=False, padding_mode='zeros')
-        return x_transformed
+        return x * attention
 
 
 class CapsNet(nn.Module):
     """ Implementacja Capsule Network dedykowana do rozpoznawania trudnych/niejednoznacznych znaków.
         Wzbogacona o dedykowaną głowicę oceniającą pewność predykcji dla modelu językowego. """
-    def  __init__(self, num_classes=94, context_dim=1024):
+    def  __init__(self, num_classes=93, context_dim=1024):
+        """ Inicjalizuje ekstraktor cech, kapsuły, routing, fuzję kontekstu i wszystkie głowice. """
         super().__init__()
         self.num_classes = num_classes
+        self.context_dim = context_dim
 
-        self.stn = AffineSTN(in_channels=1, input_size=64)
-        self.gvf_restoration = FastMorphologyFilter()
-
-        # Ekstraktor cech
+        """ Ekstraktor cech, po kolei: DeformableBlock (1 → 64), DeformableBlock (64 → 128),
+            DeformableBlock (128 → 256) ze spadkiem rozdzielczości 64x64 → 32x32 oraz SpatialAttention.
+            Uczy się adaptacyjnych przesunięć siatki dla krzywych/pochylonych znaków, zachowuje
+            połączenia rezydualne i tłumi tło oraz artefakty brzegowe wycinków CRNN (PURE/HARD). """
         self.backbone = nn.Sequential(
-            ResidualBlock(1, 64, stride=1),
-            DualAttentionBlock(64),
-            ResidualBlock(64, 128, stride=1),
+            DeformableBlock(1, 64, stride=1),
+            DeformableBlock(64, 128, stride=1),
             DeformableBlock(128, 256, stride=2),
-            DualAttentionBlock(256)
+            SpatialAttention()
         )
 
-        # PrimaryCaps — tworzy 1024 kapsuły
-        self.primary = PrimaryCaps(in_channels=256, out_channels=16, dim_caps=8, kernel_size=9, stride=3)
-        self.num_primary = 1024
-
+        """ PrimaryCaps — tworzy 1600 kapsuł pierwotnych (po 8 wymiarów każda):
+            1. Obraz wejściowy 64x64 po przejściu przez backbone (DeformableBlock ze stride=2) ma wymiar 32x32.
+            2. Konwolucja z jądrem kernel_size=5 i krokiem stride=3 (bez paddingu) daje siatkę:
+               floor((32 - 5) / 3) + 1 = 9 + 1 = 10x10 pozycji przestrzennych.
+            3. Przy out_channels=16 otrzymujemy: 10 * 10 * 16 = 1600 kapsuł, co dzieli się
+               równo przez num_groups=16 (po 100 kapsuł na grupę). """
+        self.primary = PrimaryCaps(in_channels=256, out_channels=16, dim_caps=8, kernel_size=5, stride=3)
+        self.num_primary = 1600
         # Dzielimy wejście na 16 niezależnych podprzestrzeni
         self.num_groups = 16
         self.caps_per_group = self.num_primary // self.num_groups
-
         # Macierz wag (Złota strefa inicjalizacji: 0.1)
         self.W = nn.Parameter(torch.randn(1, self.num_groups, self.caps_per_group, num_classes, 32, 8) * 0.1)
 
         # Routing z użyciem mechanizmu atencji
         self.routing = AttentionRouting(dim_caps=32)
 
-        # Głowice pomocnicze
-        self.dropout = nn.Dropout(p=0.2)
-        self.zone_head = nn.Sequential(
-            nn.Linear(32, 64),
-            nn.ReLU(inplace=False),
-            nn.Dropout(p=0.3),
-            nn.Linear(64, 3)
-        )
-        self.geom_head = nn.Sequential(nn.Linear(32, 64), nn.ReLU(False), nn.Linear(64, 7))
-        
-        # Głowica pewności - ocenia, czy geometria znaku jest spójna (kluczowe dla Transformera)
-        self.certainty_head = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.ReLU(inplace=False),
-            nn.Linear(16, 1),
-            nn.Sigmoid()
+        # Projekcje sygnałów kontekstowych z CRNN (kontekst słowa, rozkład klas CRNN, strefy geometryczne, język)
+        self.context_proj = nn.Sequential(
+            nn.Linear(context_dim, 128, bias=False),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Linear(128, num_classes, bias=False),
         )
 
-        # Dekoder rekonstrukcyjny
+        # Projekcja rozkładu prawdopodobieństw z CRNN (prawdopodobieństwa klas, geometria, język) do przestrzeni kapsułek
+        self.crnn_prob_proj = nn.Linear(num_classes, num_classes, bias=False)
+        nn.init.normal_(self.crnn_prob_proj.weight, mean=0.0, std=0.02)
+        self.geom_proj = nn.Linear(7, num_classes, bias=False)
+        self.lang_embed = nn.Embedding(3, num_classes, padding_idx=2)
+        nn.init.zeros_(self.lang_embed.weight)
+        self.context_gate_scale = nn.Parameter(torch.tensor(0.15))
+
+        # Głowice pomocnicze
+        self.dropout = nn.Dropout(p=0.2)
+        self.zone_head = nn.Sequential(nn.Linear(32, 64), nn.ReLU(inplace=False), nn.Dropout(p=0.3), nn.Linear(64, 3))
+
+        # Głowica pewności - ocenia, czy geometria znaku jest spójna (kluczowe dla Transformera)
+        self.certainty_head = nn.Sequential(nn.Linear(32, 16), nn.ReLU(inplace=False), nn.Linear(16, 1), nn.Sigmoid())
+
+        """ Dekoder rekonstrukcyjny wykorzystuje trzy warstwy Linear (32 → 128 → 256 → 1024),
+            przekształcając wektor kapsułki w obraz 32 × 32 piksele i wymuszając zachowanie
+            informacji o kształcie oraz położeniu znaku. Na koniec Sigmoid, żeby przekształcić wynik
+            do zakresu [0, 1] i Unflatten, aby uzyskać obraz wyjściowy o wymiarach (1, 32, 32). """
         self.decoder = nn.Sequential(
             nn.Linear(32, 128),
             nn.ReLU(False),
-            nn.Unflatten(1, (128, 1, 1)),
-            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=1, padding=0),
-            nn.BatchNorm2d(64), nn.ReLU(False),
-            nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(32), nn.ReLU(False),
-            nn.ConvTranspose2d(32, 16, kernel_size=4, stride=2, padding=1),
-            nn.BatchNorm2d(16), nn.ReLU(False),
-            nn.ConvTranspose2d(16, 1, kernel_size=4, stride=2, padding=1),
-            nn.Sigmoid()
+            nn.Linear(128, 256),
+            nn.ReLU(False),
+            nn.Linear(256, 1024),
+            nn.Sigmoid(),
+            nn.Unflatten(1, (1, 32, 32))
         )
 
     def set_dropout_state(self, active: bool):
@@ -1205,10 +1214,8 @@ class CapsNet(nn.Module):
 
     def forward(self, x, y=None, word_context=None, confidence=None, crnn_probs=None, boundaries=None,
                 num_iterations=3, force_dropout=False, lang_id=None) -> dict:
-        # Rekonstrukcja ciągłości pociągnięć atramentu i wyrównanie geometryczne STN
-        x_restored = self.gvf_restoration(x)
-        x_aligned = self.stn(x_restored)
-        features = self.backbone(x_aligned)
+        # Usunąłem moduł STN, ponieważ deformowalny blok DeformableBlock już uczy się przesunięć i dopasowuje siatkę do krzywizny znaku
+        features = self.backbone(x)
 
         # Ekstrakcja PrimaryCaps
         u = self.primary(features)
@@ -1218,30 +1225,132 @@ class CapsNet(nn.Module):
         u_grouped = u.view(batch_size, self.num_groups, self.caps_per_group, 1, -1, 1)
         u_hat = torch.matmul(self.W, u_grouped).squeeze(-1)
         u_hat_reshaped = u_hat.view(batch_size * self.num_groups, self.caps_per_group, self.num_classes, 32)
-
         v_j_grouped = self.routing(u_hat_reshaped, num_iterations=num_iterations)
-
         v_j_unflattened = v_j_grouped.view(batch_size, self.num_groups, self.num_classes, 32)
-        s_final = v_j_unflattened.sum(dim=1)
 
-        """ Nakładamy bezstanowy MC Dropout bez trwałej mutacji stanu modułów w trybie eval(),
-            żeby uodpornić model na błędy wycięcia, częste w inferencji (nie używamy m.train()). """
-        if force_dropout:
-            s_final = func.dropout(s_final, p=self.dropout.p, training=True)
+        # Sumujemy głosy 16 grup kapsuł i wzmacniamy sygnał używając sqash, żeby długość wektora kapsułki reprezentowała pewność predykcji
+        s_final = v_j_unflattened.sum(dim=1) * (self.num_groups ** -0.5)
 
-        # Nieliniowość Squash, żeby długość wektora kapsułki realnie reprezentowała pewność predykcji
-        norm_squared = (s_final ** 2).sum(dim=-1, keepdim=True)
-        scale = norm_squared / (1 + norm_squared)
-        v_j = scale * s_final / torch.sqrt(norm_squared + 1e-9)
+        # Modulacja aktywacji kapsułek przez metadane z CRNN (zachowuje kierunek wektora pozy)
+        total_bias = torch.zeros((batch_size, self.num_classes), device=x.device, dtype=s_final.dtype)
+        keep_crnn_signals = (
+            (torch.rand((batch_size, 1), device=x.device) > 0.35).to(s_final.dtype)
+            if self.training
+            else None
+        )
 
-        classes_norms = torch.sqrt((v_j ** 2).sum(dim=-1) + 1e-9)
-        probs = classes_norms.clamp(0.0, 1.0)
-        entropy = -torch.sum(probs * torch.log(probs + 1e-10), dim=-1)
+        """ Jako dodatkowy sygnał kontekstowy możemy podać:
+            1. Wektor kontekstu słowa (np. z CRNN) o wymiarze 1024, który jest projekcją globalną z CRNN.
+            2. Rozkład prawdopodobieństw klas z CRNN (np. 94 klasy dla EMNIST) w formie wektora softmax.
+            3. Wektor stref geometrycznych (7 wymiarów) z CRNN, który opisuje położenie znaku w obrazie.
+            4. Identyfikator języka (0 = PL, 1 = EN, 2 = neutralny padding_idx), który może być użyty
+               do modulacji aktywacji kapsułek w zależności od języka."""
+        if word_context is not None:
+            ctx_f = word_context.to(device=x.device, dtype=s_final.dtype)
+            if ctx_f.dim() == 1:
+                ctx_f = ctx_f.unsqueeze(0).expand(batch_size, -1)
 
-        # Wybór kapsułek do dekodowania i oceny pewności
-        pred_indices = classes_norms.argmax(dim=-1)
+            if ctx_f.size(-1) != self.context_dim:
+                # Dopasowanie wektora kontekstu do wymiaru self.context_dim przez padding zerami
+                padded_ctx = torch.zeros((batch_size, self.context_dim), device=x.device, dtype=s_final.dtype)
+                min_ctx = min(ctx_f.size(-1), self.context_dim)
+                padded_ctx[:, :min_ctx] = ctx_f[:, :min_ctx]
+                ctx_f = padded_ctx
+            has_ctx = (ctx_f.abs().sum(dim=-1, keepdim=True) > 1e-6).to(s_final.dtype)
+
+            if keep_crnn_signals is not None:
+                # Szum zapobiega zapamiętaniu wektora konkretnego słowa z małego zbioru PURE/HARD
+                ctx_f = ctx_f + torch.randn_like(ctx_f) * 0.15
+                has_ctx = has_ctx * keep_crnn_signals
+            total_bias = total_bias + self.context_proj(ctx_f).to(s_final.dtype) * has_ctx
+
+        if crnn_probs is not None:
+            # Dopasowanie rozkładu prawdopodobieństw CRNN do wymiaru self.num_classes przez padding zerami lub przycinanie
+            crnn_p = crnn_probs.to(device=x.device, dtype=s_final.dtype)
+
+            # Zabezpieczenie przed niezgodnością wymiarów CRNN z wymiarem self.num_classes
+            if crnn_p.dim() == 1:
+                crnn_p = crnn_p.unsqueeze(0).expand(batch_size, -1)
+            if crnn_p.size(-1) != self.num_classes:
+                padded_p = torch.zeros((batch_size, self.num_classes), device=x.device, dtype=s_final.dtype)
+                min_cls = min(crnn_p.size(-1), self.num_classes)
+                padded_p[:, :min_cls] = crnn_p[:, :min_cls]
+                crnn_p = padded_p
+
+            # Zabezpieczenie przed niezgodnością wymiarów confidence z batch_size
+            has_probs = (crnn_p.abs().sum(dim=-1, keepdim=True) > 1e-6).to(s_final.dtype)
+            if confidence is not None:
+                conf_f = torch.as_tensor(confidence, device=x.device, dtype=s_final.dtype).reshape(-1)
+                if conf_f.numel() == 1 and batch_size > 1:
+                    conf_f = conf_f.expand(batch_size)
+                elif conf_f.numel() != batch_size:
+                    raise ValueError(
+                        f"Niezgodny rozmiar confidence: oczekiwano 1 lub {batch_size}, otrzymano {tuple(conf_f.shape)}."
+                    )
+                conf_f = conf_f.unsqueeze(1).clamp(0.0, 1.0)
+                has_probs = has_probs * conf_f
+
+            # Zabezpieczenie przed nadmiernym dopasowaniem do sygnałów CRNN w treningu poprzez losowe wyciszanie 30% próbek
+            if keep_crnn_signals is not None:
+                has_probs = has_probs * keep_crnn_signals
+                corrupt_mask = (torch.rand((batch_size, 1), device=x.device) < 0.30).to(s_final.dtype)
+                rand_dist = torch.softmax(torch.randn_like(crnn_p), dim=-1)
+                crnn_p = crnn_p * (1.0 - 0.75 * corrupt_mask) + rand_dist * (0.75 * corrupt_mask)
+            total_bias = total_bias + self.crnn_prob_proj(crnn_p).to(s_final.dtype) * has_probs
+
+        if boundaries is not None:
+            bnd_f = boundaries.to(device=x.device, dtype=s_final.dtype)
+            if bnd_f.dim() == 1:
+                bnd_f = bnd_f.unsqueeze(0).expand(batch_size, -1)
+            if bnd_f.size(-1) == 7:
+                is_nonzero = bnd_f.abs().sum(dim=-1, keepdim=True) > 1e-6
+                is_emnist_dummy = (
+                    (bnd_f[:, 0:1] == 0.0)
+                    & (bnd_f[:, 1:2] == 0.0)
+                    & (bnd_f[:, 2:3] == 1.0)
+                    & (bnd_f[:, 3:4] == 1.0)
+                    & (bnd_f[:, 4:5] == 0.0)
+                )
+                has_bnd = (is_nonzero & ~is_emnist_dummy).to(s_final.dtype)
+                if self.training:
+                    has_bnd = has_bnd * (torch.rand((batch_size, 1), device=x.device) > 0.30).to(s_final.dtype)
+                total_bias = total_bias + self.geom_proj(bnd_f).to(s_final.dtype) * has_bnd
+
+        if lang_id is not None:
+            lang_idx = torch.as_tensor(lang_id, device=x.device, dtype=torch.long).view(-1)
+            if lang_idx.numel() == 1 and batch_size > 1:
+                lang_idx = lang_idx.expand(batch_size)
+            lang_idx = torch.where((lang_idx >= 0) & (lang_idx <= 1), lang_idx, torch.full_like(lang_idx, 2))
+            if self.training:
+                drop_lang = torch.rand(batch_size, device=x.device) < 0.25
+                lang_idx = torch.where(drop_lang, torch.full_like(lang_idx, 2), lang_idx)
+            total_bias = total_bias + self.lang_embed(lang_idx).to(s_final.dtype)
+        gate_strength = torch.clamp(self.context_gate_scale, min=0.0, max=0.35)
+        context_gate = 1.0 + torch.tanh(total_bias).unsqueeze(-1) * gate_strength
+        s_final = s_final * context_gate
+
+        # Nieliniowość Squash w precyzji >= float32 (ochrona przed underflow/overflow w float16 AMP)
+        work_dtype = torch.float32 if s_final.dtype in (torch.float16, torch.bfloat16) else s_final.dtype
+        v_j_f = squash(s_final.to(dtype=work_dtype), dim=-1)
+        classes_norms = torch.sqrt((v_j_f ** 2).sum(dim=-1) + 1e-8)
+        v_j = v_j_f.to(dtype=s_final.dtype)
+
+        # Zwracamy prawdopodobieństwa klas w postaci softmax, z wykluczeniem tokenu [blank] pod indeksem 0
+        probs = torch.softmax(classes_norms, dim=-1)
+        if self.num_classes > 1:
+            probs = probs.clone()
+            probs[:, 0] = 0.0
+
+        # Normalizacja długości kapsuł do rozkładu prawdopodobieństwa (suma = 1.0) w float32 przed entropią Shannona
+        p_dist = probs.float()
+        p_dist = p_dist / p_dist.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        entropy = -(p_dist * torch.log(p_dist.clamp_min(1e-8))).sum(dim=-1)
+        # Wybór kapsułek do dekodowania i oceny pewności (z wykluczeniem tokenu [blank] pod indeksem 0)
+        valid_norms = classes_norms.detach().clone()
+        if self.num_classes > 1:
+            valid_norms[:, 0] = -1.0
+        pred_indices = valid_norms.argmax(dim=-1)
         y_indices = pred_indices if y is None else y
-
         batch_arange = torch.arange(batch_size, device=v_j.device)
 
         """ W treningu Dropout jest aktywny dopiero od 2. epoki (dropout_active=True),
@@ -1256,105 +1365,65 @@ class CapsNet(nn.Module):
             rozkład wejściowy jest identyczny w treningu i inferencji (brak zawyżania pewności przy pomyłkach). """
         pred_v = v_j[batch_arange, pred_indices]
         certainty_in = func.dropout(pred_v, p=self.dropout.p, training=apply_dropout)
-
         reconstruction = self.decoder(stochastic_v)
         z_logits = self.zone_head(stochastic_v)
-        g_stats = self.geom_head(stochastic_v)
         certainty = self.certainty_head(certainty_in)
 
+        """ Wynik końcowy zawiera zarówno surowe wektory kapsułek, jak i prawdopodobieństwa klas, entropię, rekonstrukcję oraz ocenę pewności,
+            nie ma g_stats, bo nie jest używana w tym modelu. """
         return {
             "norms": classes_norms,
             "probs": probs,
             "entropy": entropy,
             "reconstruction": reconstruction,
             "z_logits": z_logits,
-            "g_stats": g_stats,
             "certainty": certainty,
-            "capsules": v_j
+            "capsules": v_j,
         }
 
     def freeze_backbone(self):
+        """ Zamraża początkowe warstwy backbone przed fazą HARD_MINING. """
         for name, param in self.named_parameters():
             if "backbone.0" in name or "backbone.1" in name:
                 param.requires_grad = False
             else:
                 param.requires_grad = True
-        print("Backbone częściowo odmrożony (Deformable + Attention).")
+        tqdm.write('Backbone częściowo odmrożony (Deformable + Attention).')
 
     def unfreeze_backbone(self):
+        """ Przywraca możliwość aktualizacji wszystkich parametrów modelu. """
         for param in self.parameters():
             param.requires_grad = True
-        print(f"[{now()}] Cały model odmrożony.")
+        tqdm.write(f'[{now()}] Cały model odmrożony.')
 
-    def generate_shapiq_explanation(self, image_tensor: torch.Tensor, target_class: int, grid_size: tuple = (4, 8), budget: int = 512):
-        self.eval()
-        device = image_tensor.device
-
-        B, C, H, W = image_tensor.shape
-        patch_h = H // grid_size[0]
-        patch_w = W // grid_size[1]
-
-        def model_predict_wrapper(masks: np.ndarray) -> np.ndarray:
-            """ Funkcja pomocnicza do predykcji modelu na zestawie masek. Przyjmuje maski w formacie binarnym i zwraca normy kapsułek
-                dla docelowej klasy. Używana w algorytmie SHAPiQ do oceny wpływu poszczególnych masek na predykcję modelu. """
-            num_coalitions = masks.shape[0]
-            scores = []
-
-            with torch.no_grad():
-                batch_size = 32
-                for i in range(0, num_coalitions, batch_size):
-                    mask_batch = masks[i:i + batch_size]
-                    current_bs = mask_batch.shape[0]
-
-                    masked_imgs = torch.zeros(current_bs, C, H, W, device=device)
-
-                    for b in range(current_bs):
-                        for row in range(grid_size[0]):
-                            for col in range(grid_size[1]):
-                                player_idx = row * grid_size[1] + col
-                                if mask_batch[b, player_idx] == 1:
-                                    masked_imgs[b, :, row * patch_h:(row + 1) * patch_h, col * patch_w:(col + 1) * patch_w] = (
-                                        image_tensor[0, :, row * patch_h:(row + 1) * patch_h, col * patch_w:(col + 1) * patch_w]
-                                    )
-
-                    outputs = self.forward(masked_imgs)
-                    norms = outputs["norms"] if isinstance(outputs, dict) else outputs
-                    batch_scores = norms[:, target_class].cpu().numpy()
-                    scores.extend(batch_scores)
-
-            return np.array(scores)
-
-        return model_predict_wrapper
-
-    def predict_char(self, crop_tensor, encoder, word_context=None, confidence=None, boundaries=None, crnn_probs=None, mc_samples=8):
+    def predict_char(self, crop_tensor, encoder, word_context=None, confidence=None, boundaries=None, crnn_probs=None, mc_samples=8, lang_id=None):
         """ Metoda inferencyjna z TTA (Test-Time Augmentation). 
-            Generuje warianty geometryczne wycinka (przesunięcia poziome i lekkie zwężenie), przechodzi przez sieć,
-            a następnie uśrednia surowe wektory kapsułek (v_j) zamiast gotowych prawdopodobieństw. 
+            Generuje warianty geometryczne wycinka (przesunięcia poziome i lekkie zwężenie), przechodzi przez sieć
+            w jednym zbatchowanym przebiegu, a następnie uśrednia surowe wektory kapsułek (v_j) zamiast gotowych prawdopodobieństw. 
             Dzięki temu model uodparnia się na błędy wycięcia (croppingu) z CRNN. """
         self.eval()
         if crop_tensor.dim() == 3:
             crop_tensor = crop_tensor.unsqueeze(0)
-
+        elif crop_tensor.dim() != 4 or crop_tensor.size(0) != 1:
+            raise ValueError(
+                f"predict_char oczekuje pojedynczego wycinka znaku [C, H, W] lub [1, C, H, W], otrzymano {tuple(crop_tensor.shape)}."
+            )
         std_val = float(EMNIST_NORM_STD[0]) if isinstance(EMNIST_NORM_STD, (list, torch.Tensor)) else float(EMNIST_NORM_STD)
         mean_val = float(EMNIST_NORM_MEAN[0]) if isinstance(EMNIST_NORM_MEAN, (list, torch.Tensor)) else float(EMNIST_NORM_MEAN)
-
         # Wartość czarnego tła w przestrzeni po normalizacji (zamiast 0.0, które daje jasnoszarą ramkę)
         bg_val = -mean_val / (std_val + 1e-9)
 
-        all_capsules = []
-        all_certainties = []
-        all_recon_errors = []
-
         # Definicja prostych, bezstratnych wariantów TTA w locie dla uodpornienia na przesunięcia granic CTC w wycinku
         b, c, h, w = crop_tensor.shape
+        shift_px = min(3, max(1, w - 1))
         tta_views = [crop_tensor]
 
         # Widok 1: Przesunięcie w prawo o 3 px (kompensacja przesunięcia ramki CTC w lewo)
-        shift_right = torch.nn.functional.pad(crop_tensor[:, :, :, :-3], (3, 0, 0, 0), mode='constant', value=bg_val)
+        shift_right = torch.nn.functional.pad(crop_tensor[:, :, :, :-shift_px], (shift_px, 0, 0, 0), mode='constant', value=bg_val)
         tta_views.append(shift_right)
 
         # Widok 2: Przesunięcie w lewo o 3 px (kompensacja przesunięcia ramki CTC w prawo)
-        shift_left = torch.nn.functional.pad(crop_tensor[:, :, :, 3:], (0, 3, 0, 0), mode='constant', value=bg_val)
+        shift_left = torch.nn.functional.pad(crop_tensor[:, :, :, shift_px:], (0, shift_px, 0, 0), mode='constant', value=bg_val)
         tta_views.append(shift_left)
 
         # Widok 3: Lekkie zwężenie poziome do 90% szerokości (kompensacja zbyt szerokich wycinków CTC)
@@ -1365,50 +1434,78 @@ class CapsNet(nn.Module):
         squeezed = torch.nn.functional.pad(squeezed, (pad_l, pad_r, 0, 0), mode='constant', value=bg_val)
         tta_views.append(squeezed)
 
+        """ Przebieg główny (backbone + PrimaryCaps + routing) wykonujemy dokładnie raz dla 4 widoków TTA;
+            próbkowanie MC Dropout powielamy wyłącznie dla lekkich głowic (decoder, certainty_head). """
+        samples_per_view = max(1, int(mc_samples) // len(tta_views))
+        tta_stack = torch.cat(tta_views, dim=0)
+        tta_bs = tta_stack.size(0)
+
+        def _match_batch(t, target_bs, is_vector=False):
+            """ Dopasowuje rozmiar batcha metadanych do wszystkich widoków TTA. """
+            if t is None or not torch.is_tensor(t):
+                return t
+            if is_vector and t.dim() == 1:
+                t = t.unsqueeze(0)
+            if t.dim() == 0:
+                return t.unsqueeze(0).expand(target_bs)
+            if t.size(0) == target_bs:
+                return t
+            if t.size(0) == 1:
+                return t.expand((target_bs,) + (-1,) * (t.dim() - 1))
+            raise ValueError(
+                f"Niezgodny wymiar batcha metadanych w predict_char: oczekiwano 1 lub {target_bs}, otrzymano {tuple(t.shape)}."
+            )
+
         with torch.no_grad():
-            for view in tta_views:
-                # Rozdzielamy mc_samples na liczbę widoków TTA
-                samples_per_view = max(1, mc_samples // len(tta_views))
-                for _ in range(samples_per_view):
-                    outputs = self.forward(view, force_dropout=True)
+            outputs = self.forward(
+                tta_stack,
+                word_context=_match_batch(word_context, tta_bs, is_vector=True),
+                confidence=_match_batch(confidence, tta_bs, is_vector=False),
+                crnn_probs=_match_batch(crnn_probs, tta_bs, is_vector=True),
+                boundaries=_match_batch(boundaries, tta_bs, is_vector=True),
+                force_dropout=(samples_per_view == 1),
+                lang_id=_match_batch(lang_id, tta_bs, is_vector=False),
+            )
+            all_capsules = outputs["capsules"]
 
-                    v_j = outputs["capsules"]
-                    certainty = outputs["certainty"]
-                    reconstruction = outputs["reconstruction"]
-
-                    all_capsules.append(v_j)
-                    all_certainties.append(certainty)
-
-                    # MSE rekonstrukcji jako wskaźnik wadliwego wycięcia (po sprowadzeniu wejścia do [0, 1])
-                    t_target = torch.nn.functional.interpolate(view, size=(32, 32), mode='bilinear', align_corners=False)
-                    t_target_norm = ((t_target * std_val) + mean_val).clamp(0.0, 1.0)
-                    mse_error = torch.nn.functional.mse_loss(reconstruction, t_target_norm).item()
-                    all_recon_errors.append(mse_error)
+            # MSE rekonstrukcji jako wskaźnik wadliwego wycięcia (po sprowadzeniu wejścia do [0, 1])
+            t_target = torch.nn.functional.interpolate(tta_stack, size=(32, 32), mode='bilinear', align_corners=False)
+            t_target_norm = ((t_target * std_val) + mean_val).clamp(0.0, 1.0)
+            if samples_per_view > 1:
+                valid_norms = outputs["norms"].detach().clone()
+                if self.num_classes > 1:
+                    valid_norms[:, 0] = -1.0
+                pred_indices = valid_norms.argmax(dim=-1)
+                pred_v = all_capsules[torch.arange(tta_bs, device=all_capsules.device), pred_indices]
+                pred_v_mc = pred_v.repeat(samples_per_view, 1)
+                stochastic_v = func.dropout(pred_v_mc, p=self.dropout.p, training=True)
+                certainty_in = func.dropout(pred_v_mc, p=self.dropout.p, training=True)
+                reconstruction = self.decoder(stochastic_v)
+                all_certainties = self.certainty_head(certainty_in)
+                t_target_norm = t_target_norm.repeat(samples_per_view, 1, 1, 1)
+            else:
+                all_certainties = outputs["certainty"]
+                reconstruction = outputs["reconstruction"]
+            avg_recon_error = torch.nn.functional.mse_loss(reconstruction, t_target_norm, reduction='mean').item()
 
         """ Zamiast uśredniać gotowe prawdopodobieństwa, uśredniamy geometryczne wektory kapsułek.
             To uśrednia kierunki przestrzenne i uodparnia na rotację/przesunięcie w kadrze. """
-        avg_capsules = torch.stack(all_capsules).mean(dim=0)
-
-        # Wyliczamy ostateczne normy z uśrednionego wektora przestrzennego
-        if avg_capsules.dim() == 3:
-            avg_norms = torch.sqrt((avg_capsules ** 2).sum(dim=-1) + 1e-9).squeeze(0)  # [num_classes]
-            winning_capsule_vector = avg_capsules[0, avg_norms.argmax(), :]
-        else:
-            avg_norms = torch.sqrt((avg_capsules ** 2).sum(dim=-1) + 1e-9)
-            winning_capsule_vector = avg_capsules[avg_norms.argmax(), :]
-
-        # Normalizacja sumy norm zamiast softmax (unikamy sztucznego spłaszczenia na 93 klasach)
-        avg_probs = avg_norms / (avg_norms.sum(dim=-1, keepdim=True) + 1e-9)
-        avg_certainty = torch.stack(all_certainties).mean().item()
-        avg_recon_error = sum(all_recon_errors) / len(all_recon_errors)
-
-        # Wariancja epistemiczna z uśrednionych norm
-        epistemic_variance = torch.stack([torch.norm(c, dim=-1) for c in all_capsules]).var(dim=0).mean().item()
-
-        top_norms, top_indices = torch.topk(avg_norms, 2, dim=-1)
+        avg_capsules = all_capsules.mean(dim=0, keepdim=True)
+        # Wyliczamy ostateczne normy z uśrednionego wektora przestrzennego i blokujemy token [blank] (indeks 0)
+        avg_norms = torch.sqrt((avg_capsules ** 2).sum(dim=-1) + 1e-9).squeeze(0)
+        valid_norms = avg_norms.clone()
+        valid_norms[0] = 0.0
+        selection_norms = valid_norms.clone()
+        selection_norms[0] = -1.0
+        winning_idx = int(selection_norms.argmax().item())
+        winning_capsule_vector = avg_capsules[0, winning_idx, :]
+        # Normalizacja sumy nieujemnych norm (bez [blank]) zamiast softmax
+        avg_probs = valid_norms / (valid_norms.sum(dim=-1, keepdim=True) + 1e-9)
+        avg_certainty = all_certainties.mean().item()
+        # Wariancja epistemiczna z uśrednionych norm (z wykluczeniem [blank])
+        epistemic_variance = torch.norm(all_capsules[..., 1:, :], dim=-1).var(dim=0, unbiased=False).mean().item()
+        top_norms, _ = torch.topk(selection_norms, 2, dim=-1)
         entropy = -torch.sum(avg_probs * torch.log(avg_probs + 1e-10))
-
-        winning_idx = top_indices[0].item() if top_indices.dim() == 1 else top_indices[0, 0].item()
         conf = top_norms[0].item() if top_norms.dim() == 1 else top_norms[0, 0].item()
         margin = (top_norms[0] - top_norms[1]).item() if top_norms.numel() > 1 else 0.0
 
@@ -1420,1827 +1517,1504 @@ class CapsNet(nn.Module):
             'epistemic_unc': epistemic_variance,
             'capsnet_certainty': avg_certainty,
             'reconstruction_error': avg_recon_error,
-            'capsule_embedding': winning_capsule_vector
+            'capsule_embedding': winning_capsule_vector,
+            'probs': avg_probs
         }
 
 
-def get_crnn_error_weights(char_true, char_pred, encoder, top_n=20):
-    """ Oblicza wagi błędów CRNN dla CapsNet w celu skupienia się na trudnych literach. """
-    errors = [t for t, p in zip(char_true, char_pred) if t != p and t != '[pusty]']
-
-    if not errors:
-        return torch.ones(encoder.get_num_classes())
-
-    # Liczymy pomyłki dla każdego znaku
-    error_counts = pd.Series(errors).value_counts()
-
-    # Wybieramy top_n najtrudniejszych znaków
-    top_errors = error_counts.head(top_n).index.tolist()
-
-    # Tworzymy tensor wag
-    weights = torch.ones(encoder.get_num_classes())
-    for char in top_errors:
-        idx = encoder.encode(char)
-        if idx is not None:
-            # Zwiększamy wagę dla trudnych znaków o 50%
-            weights[idx] = 2.0
-
-    return weights
-
-
-class SSIMLoss(nn.Module):
-    """ Implementacja Structural Similarity do rekonstrukcji znaków. """
-    def __init__(self, window_size=11, channel=1):
-        super(SSIMLoss, self).__init__()
-        self.window_size = window_size
-        self.channel = channel
-        self.window = self.create_window(window_size, channel)
-
-    @staticmethod
-    def create_window(window_size, channel):
-        def gaussian(window_size, sigma):
-            gauss = torch.Tensor([np.exp(-(x - window_size//2)**2/float(2*sigma**2)) for x in range(window_size)])
-            return gauss/gauss.sum()
-        _1D_window = gaussian(window_size, 1.5).unsqueeze(1)
-        _2D_window = _1D_window.mm(_1D_window.t()).float().unsqueeze(0).unsqueeze(0)
-        return nn.Parameter(_2D_window.expand(channel, 1, window_size, window_size).contiguous(), requires_grad=False)
-
-    def forward(self, img1, img2):
-        self.window = self.window.to(img1.device)
-        mu1 = func.conv2d(img1, self.window, padding=self.window_size//2, groups=self.channel)
-        mu2 = func.conv2d(img2, self.window, padding=self.window_size//2, groups=self.channel)
-        mu1_sq, mu2_sq, mu1_mu2 = mu1.pow(2), mu2.pow(2), mu1 * mu2
-        sigma1_sq = func.conv2d(img1 * img1, self.window, padding=self.window_size//2, groups=self.channel) - mu1_sq
-        sigma2_sq = func.conv2d(img2 * img2, self.window, padding=self.window_size//2, groups=self.channel) - mu2_sq
-        sigma12 = func.conv2d(img1 * img2, self.window, padding=self.window_size//2, groups=self.channel) - mu1_mu2
-        C1, C2 = 0.01**2, 0.03**2
-        ssim_map = ((2 * mu1_mu2 + C1) * (2 * sigma12 + C2)) / ((mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2))
-        return 1.0 - ssim_map.mean()
-
-
-class CapsNetDecoder(nn.Module):
-    """ Dekoder rekonstrukcyjny dla sieci CapsNet. Odgrywa rolę regularyzatora wymuszającego na kapsułkach
-        kodowanie wizualnych cech znaków, niezbędnych do odtworzenia oryginalnego obrazu. Do sieci w pełni
-        połączonej przepuszczany jest wyłącznie wektor aktywnej kapsułki. """
-    def __init__(self, num_classes=94, capsule_dim=16, img_size=64):
-        super().__init__()
-        self.img_size = img_size
-        self.num_classes = num_classes
-
-        self.decoder = nn.Sequential(
-            nn.Linear(capsule_dim, 512),
-            nn.ReLU(inplace=False),
-            nn.Linear(512, 1024),
-            nn.ReLU(inplace=False),
-            nn.Linear(1024, img_size * img_size),
-            nn.Sigmoid()  # Piksele w zakresie [0, 1]
-        )
-
-    def forward(self, x, target=None):
-        batch_size = x.size(0)
-        if target is not None:
-            # Maskowanie: wybieramy tylko wektor kapsułki odpowiadającej etykiecie
-            mask = func.one_hot(target, num_classes=self.num_classes).unsqueeze(-1)
-            x = (x * mask).sum(dim=1)
-        else:
-            # Podczas inferencji: wybieramy najsilniejszą kapsułkę (norma wektora)
-            v_mag = torch.norm(x, dim=-1)
-            _, max_idx = v_mag.max(dim=1)
-            mask = func.one_hot(max_idx, num_classes=self.num_classes).unsqueeze(-1)
-            x = (x * mask).sum(dim=1)
-
-        reconstructed = self.decoder(x)
-        return reconstructed.view(batch_size, 1, self.img_size, self.img_size)
-
-
-def calculate_capsule_loss(margin_loss, images, reconstructions, alpha=0.0005):
-    """ Łączy Margin Loss z Reconstruction Loss. """
-    recon_loss = func.mse_loss(reconstructions, images, reduction='sum') / images.size(0)
-    return margin_loss + alpha * recon_loss
-
-
-class UncertaintyAwareMarginLoss(nn.Module):
-    """ Margin Loss ważona niepewnością CRNN ze zintegrowaną relaksacją marginesów.
-        Zastępuje destrukcyjny Label Smoothing poprzez dynamiczne zacieśnianie 
-        celów optymalizacji, chroniąc gradienty wektorów przed konfliktem. """
-    def __init__(self, num_classes, device, gamma=2.0, smoothing=0.0): 
-        super().__init__()
-        self.num_classes = num_classes
-        self.device = device
-        self.smoothing = smoothing
-
-    def forward(self, norms, labels, crnn_confidence=None, source_quality_weight=None):
-        # Czysty One-hot bez rozmazywania ułamkami (zapobiega sprzecznym gradientom)
-        labels_one_hot = torch.eye(self.num_classes, device=self.device)[labels]
-
-        # Relaksacja marginesów
-        m_pos_target = 0.9 - (self.smoothing if self.smoothing > 0 else 0.0)
-        m_neg_target = 0.1 + (self.smoothing * 0.5 if self.smoothing > 0 else 0.0)
-
-        # Składowe funkcji straty z nowymi celami
-        m_pos = torch.pow(torch.relu(m_pos_target - norms), 2)
-        m_neg = torch.pow(torch.relu(norms - m_neg_target), 2)
-
-        # Aplikacja maski, zapewnia czysty kierunek gradientu
-        lambda_val = 0.5 * (10.0 / self.num_classes) 
-        margin_loss = (labels_one_hot * m_pos + lambda_val * (1.0 - labels_one_hot) * m_neg)
-        margin_loss = margin_loss.sum(dim=1)
-
-        # Jeśli próbka pochodzi z realnego słowa, skalujemy surowość marginesu
-        if source_quality_weight is not None:
-            margin_loss = margin_loss * source_quality_weight
-
-        # Odpowiednie ważenie niepewnością CRNN: im niższa pewność, tym większa waga straty
-        if crnn_confidence is not None:
-            uncertainty_weight = 2.0 - crnn_confidence.clamp(0, 1)
-            margin_loss = margin_loss * uncertainty_weight
-
-        return margin_loss.mean()
-
-
-class ContrastiveCapsuleLoss(nn.Module):
-    """ Contrastive loss dla lepszej separacji kapsułek.
-        Redukuje confusion na podobnych znakach: l/I, 0/O, 5/S, rn/m
-        Kluczowe dla routing quality do Transformera. """
-    def __init__(self, margin=1.0, temperature=0.07):
-        super().__init__()
-        self.margin = margin
-        self.temperature = temperature
-
-    def forward(self, capsules, labels):
-        """
-        capsules: [N, num_classes, caps_dim] - All class capsules
-        labels: [N] - True labels
-        """
-        N = capsules.size(0)
-        num_classes = capsules.size(1)
-
-        # Extract winning capsules (predicted class)
-        predicted = capsules.norm(dim=-1).argmax(dim=1)  # [N]
-
-        # Get capsule vectors for predicted classes
-        batch_idx = torch.arange(N, device=capsules.device)
-        pred_capsules = capsules[batch_idx, predicted]  # [N, caps_dim]
-
-        # Normalize for cosine similarity
-        pred_norm = func.normalize(pred_capsules, dim=-1)
-
-        # Compute pairwise similarities
-        sim_matrix = torch.matmul(pred_norm, pred_norm.t())  # [N, N]
-
-        # Create positive/negative masks
-        label_matrix = labels.unsqueeze(1) == labels.unsqueeze(0)  # [N, N]
-        positive_mask = label_matrix.float()
-        negative_mask = 1 - positive_mask
-
-        # Remove diagonal (self-similarity)
-        positive_mask = positive_mask - torch.eye(N, device=capsules.device)
-
-        # Avoid division by zero
-        pos_count = positive_mask.sum(dim=1).clamp(min=1)
-        neg_count = negative_mask.sum(dim=1).clamp(min=1)
-
-        # Average similarities
-        pos_sim = (sim_matrix * positive_mask).sum(dim=1) / pos_count
-        neg_sim = (sim_matrix * negative_mask).sum(dim=1) / neg_count
-
-        # Margin-based contrastive loss
-        loss = torch.relu(self.margin - pos_sim + neg_sim).mean()
-
-        return loss
-
-
 class CapsNetLoss(nn.Module):
-    """ Hybrydowa funkcja straty dla sieci CapsNet, łącząca klasyfikację z weryfikacją morfologiczną.
-        Wspiera uncertainty-aware training dla CRNN → CapsNet.
-        Składa się z:
-        1. Uncertainty-Aware Focal Margin Loss: Ważona niepewnością CRNN.
-        2. Reconstruction Loss (BCE + SSIM): Weryfikacja kształtu znaku.
-        3. Contrastive Capsule Loss: Separacja podobnych znaków. """
-    def __init__(self, num_classes, device, reconstruction_weight=5.0, crnn_weights=None, smoothing=0.1, gamma=2.0):
-        super(CapsNetLoss, self).__init__()
-        self.num_classes = num_classes
-        self.device = device
-        self.reconstruction_weight = reconstruction_weight
-        self.smoothing = smoothing
-        self.gamma = gamma
+    """ Łączy Uncertainty-Aware Margin Loss, rekonstrukcję BCE i kalibrację pewności. """
+    def __init__(self, num_classes, reconstruction_weight=0.0, crnn_weights=None, smoothing=0.0):
+        super().__init__()
+        self.reconstruction_weight = float(reconstruction_weight)
+        self.smoothing = float(smoothing)
+        weights = (
+            crnn_weights.detach().float().view(-1)
+            if crnn_weights is not None
+            else torch.ones(num_classes, dtype=torch.float32)
+        )
+        self.register_buffer("weights", weights)
 
-        # Zapewniamy, że wagi mają odpowiedni kształt
-        if crnn_weights is not None:
-            self.weights = crnn_weights.to(device).view(1, -1)
+    def forward(
+        self,
+        probs,
+        labels,
+        images=None,
+        reconstructions=None,
+        crnn_confidence=None,
+        certainty_preds=None,
+        source_quality_weight=None,
+    ):
+        if probs.size(-1) <= 1:
+            return torch.tensor(0.0, device=probs.device, dtype=probs.dtype)
+        char_norms = probs[:, 1:].float()
+        num_char_classes = char_norms.size(-1)
+        labels_long = labels.long()
+        valid_mask = (labels_long >= 1) & (labels_long < probs.size(-1))
+
+        # Obliczamy Margin Loss tylko dla poprawnych etykiet (ignorujemy token [blank] i niepoprawne indeksy)
+        if valid_mask.any():
+            # Wyciągamy tylko poprawne normy i etykiety, a następnie tworzymy one-hot encoding dla Margin Loss
+            char_norms_v = char_norms[valid_mask]
+            char_labels = labels_long[valid_mask] - 1
+            one_hot = func.one_hot(char_labels, num_classes=num_char_classes).to(dtype=char_norms_v.dtype)
+
+            # Na podstawie norm kapsułek obliczamy Margin Loss z uwzględnieniem wygładzania
+            m_pos_t = 0.9 - (self.smoothing if self.smoothing > 0.0 else 0.0)
+            m_neg_t = 0.1 + (0.5 * self.smoothing if self.smoothing > 0.0 else 0.0)
+            m_pos = func.relu(m_pos_t - char_norms_v).pow(2)
+            m_neg = func.relu(char_norms_v - m_neg_t).pow(2)
+            lambda_val = 0.5 * (10.0 / num_char_classes)
+            margin_loss = (one_hot * m_pos + lambda_val * (1.0 - one_hot) * m_neg).sum(dim=1)
+
+            # Wagi klas z CRNN oraz wagi jakości źródła i pewności CRNN są stosowane do Margin Loss
+            cw = self.weights.to(device=probs.device, dtype=margin_loss.dtype)
+            if cw.numel() == probs.size(-1):
+                cw = cw[1:]
+            if cw.numel() == num_char_classes:
+                margin_loss = margin_loss * cw[char_labels]
+
+            # Wagi jakości źródła i pewności CRNN są stosowane do Margin Loss
+            if source_quality_weight is not None:
+                sq_w = source_quality_weight.view(-1).to(device=probs.device, dtype=margin_loss.dtype)
+                if sq_w.numel() == probs.size(0):
+                    margin_loss = margin_loss * sq_w[valid_mask]
+
+            # Wagi pewności CRNN są stosowane do Margin Loss, aby wzmocnić sygnał gradientu dla bardziej pewnych predykcji
+            if crnn_confidence is not None:
+                crnn_c = crnn_confidence.view(-1).to(device=probs.device, dtype=margin_loss.dtype)
+                if crnn_c.numel() == probs.size(0):
+                    crnn_c = crnn_c[valid_mask]
+                margin_loss = margin_loss * (2.0 - crnn_c.clamp(0.0, 1.0))
+            total_loss = margin_loss.mean()
         else:
-            self.weights = torch.ones(1, num_classes).to(device)
+            total_loss = torch.tensor(0.0, device=probs.device, dtype=char_norms.dtype)
 
-        self.ssim = SSIMLoss(window_size=11).to(device)
-
-        # Uncertainty-aware margin loss
-        self.uncertainty_margin = UncertaintyAwareMarginLoss(num_classes, device, gamma, smoothing)
-
-        # Contrastive capsule loss
-        self.contrastive_caps = ContrastiveCapsuleLoss(margin=1.0)
-
-    def forward(self, images, labels, probs, reconstructions, g_stats, boundaries,
-                crnn_confidence=None, class_capsules=None, lambda_contrastive=0.0, certainty_preds=None, source_quality_weight=None):
-        labels = labels.long()
-
-        # Uncertantity-aware margin loss
-        weighted_margin = self.uncertainty_margin(probs, labels, crnn_confidence=crnn_confidence, source_quality_weight=source_quality_weight)
-
-        # Wyłączamy autocast i wymuszamy float32, ponieważ F.binary_cross_entropy jest blokowane w float16 (RuntimeError)
-        with torch.amp.autocast("cuda", enabled=False):
-            # Reconstruction Loss (BCE + SSIM) z zabezpieczeniem przed NaN
-            target = torch.nn.functional.interpolate(images.float(), size=(32, 32), mode='bilinear', align_corners=False)
-
-            std_val = float(EMNIST_NORM_STD[0]) if isinstance(EMNIST_NORM_STD, (list, torch.Tensor)) else float(EMNIST_NORM_STD)
-            mean_val = float(EMNIST_NORM_MEAN[0]) if isinstance(EMNIST_NORM_MEAN, (list, torch.Tensor)) else float(EMNIST_NORM_MEAN)
-
-            t_norm = (target * std_val) + mean_val
-            t_norm = t_norm.clamp(0, 1)
-
-            # Binary Cross Entropy wywala NaN przy 0 lub 1 logarytmu, dlatego dodajemy margines
-            epsilon = 1e-7
-            r_norm = reconstructions.float().clamp(epsilon, 1.0 - epsilon)
-            
-            # Liczymy błędy na wspólnej skali
-            bce_l = torch.nn.functional.binary_cross_entropy(r_norm, t_norm)
-            ssim_l = self.ssim(r_norm, t_norm)
-
-            recon_total = 0.7 * bce_l + 0.3 * ssim_l
-
-        # Dodatkowe zabezpieczenie: jeśli total_loss jest NaN (np. z MarginLoss), przytnij go
-        total_loss = weighted_margin + self.reconstruction_weight * recon_total
-        
-        if torch.isnan(total_loss).any():
-            # Zamiast pozwolić na propagację NaN, zastępujemy je zerem
-            total_loss = torch.nan_to_num(total_loss, nan=0.0, posinf=0.0, neginf=0.0)
+        """ Używamy BCE, tylko jeśli waga rekonstrukcji jest większa od zera i obrazy wejściowe oraz rekonstrukcje są dostępne,
+            żeby wymusić zachowanie informacji o kształcie i położeniu znaku w wektorze kapsułki. """
+        eps = 1e-6
+        if self.reconstruction_weight > 0.0 and images is not None and reconstructions is not None:
+            with torch.amp.autocast(images.device.type, enabled=False):
+                target = func.interpolate(images.float(), size=reconstructions.shape[-2:], mode="bilinear", align_corners=False)
+                target = (target * float(EMNIST_NORM_STD[0]) + float(EMNIST_NORM_MEAN[0])).clamp(0.0, 1.0)
+                recon_loss = func.binary_cross_entropy(reconstructions.float().clamp(eps, 1.0 - eps), target)
+            total_loss = total_loss + self.reconstruction_weight * recon_loss
 
         if certainty_preds is not None:
             with torch.no_grad():
-                predicted_classes = probs.argmax(dim=1)
-                
-                # 1.0 jeśli CapsNet trafił poprawnie, 0.0 jeśli to pomyłka / fragment / zbitka
-                correctness = (predicted_classes == labels).float().unsqueeze(1)
-            with torch.amp.autocast("cuda", enabled=False):
-                cert_clamped = certainty_preds.float().clamp(epsilon, 1.0 - epsilon)
-                certainty_loss = torch.nn.functional.binary_cross_entropy(cert_clamped, correctness)
+                valid_probs = probs.detach().clone()
+                if valid_probs.size(1) > 1:
+                    valid_probs[:, 0] = -1.0
+                correctness = (valid_probs.argmax(dim=1) == labels_long).float().unsqueeze(1)
+            with torch.amp.autocast(certainty_preds.device.type, enabled=False):
+                certainty_loss = func.binary_cross_entropy(certainty_preds.float().clamp(eps, 1.0 - eps), correctness)
             total_loss = total_loss + 0.5 * certainty_loss
-
-        # Contrastive capsule loss
-        if lambda_contrastive > 0 and class_capsules is not None:
-            contrastive_loss = self.contrastive_caps(class_capsules, labels)
-            total_loss = total_loss + lambda_contrastive * contrastive_loss
 
         return total_loss
 
-
-def calculate_cer(preds, targets, encoder) -> float:
-    """ Oblicza CER na poziomie pojedynczych znaków (Character Error Rate).
-        Idealna do walidacji CapsNet na zbiorze eMNIST lub wyciętych znakach PURE."""
-    # Konwersja na CPU i numpy (jeśli to Tensory)
-    if torch.is_tensor(preds):
-        preds = preds.detach().cpu().numpy()
-    if torch.is_tensor(targets):
-        targets = targets.detach().cpu().numpy()
-
-    # Jawne wymuszenie typu ndarray i spłaszczenie
-    p_arr: np.ndarray = np.asarray(preds).ravel()
-    t_arr: np.ndarray = np.asarray(targets).ravel()
-
-    if len(t_arr) == 0:
-        return 0.0
-
-    total_dist = 0
-    # Używamy min, aby zip nie uciął danych bez ostrzeżenia, choć przy klasyfikacji znaków długości powinny być równe.
-    for p, t in zip(p_arr, t_arr):
-        try:
-            # Rzutowanie na int, aby uniknąć problemów z typami np.int64
-            p_char = encoder.decode(int(p))
-            t_char = encoder.decode(int(t))
-            if p_char != t_char:
-                total_dist += 1
-        except (TypeError, ValueError):
-            # Obsługa błędnych indeksów w encoderze
-            total_dist += 1
-
-    # Matematyczna definicja CER dla klasyfikacji: (S+D+I)/N
-    return float(total_dist / len(t_arr))
-
-
-def calculate_cer_on_hard_cases(model, loader, device, encoder, desc="Test Hard Cases"):
-    """ Oblicza CER do wyników na poziomie pojedynczych znaków na zbiorze HARD z treningu CRNN. """
-    if loader is None or len(loader) == 0:
-        print("Brak danych ze zbioru Hard w dataloaderze.")
-        return 0.0, 0.0
-
-    model.eval()
-    total_cer = 0.0
-    total_acc = 0.0
-    total_samples = 0
-
-    with torch.no_grad():
-        for batch in tqdm(loader, desc=desc, leave=False):
-            batch_cuda = [b.to(device) if torch.is_tensor(b) else b for b in batch]
-
-            # Bezpieczne rozpakowanie
-            inputs = batch_cuda[0]
-            targets = batch_cuda[1]
-            zones = batch_cuda[2] if len(batch_cuda) > 2 else None
-            boundaries = batch_cuda[3] if len(batch_cuda) > 3 else None
-            context_vecs = batch_cuda[4] if len(batch_cuda) > 4 else None
-            confs = batch_cuda[5] if len(batch_cuda) > 5 else None
-            crnn_p = batch_cuda[6] if len(batch_cuda) > 6 else None
-
-            # Forward pass
-            outputs = model(inputs, word_context=context_vecs, confidence=confs, crnn_probs=crnn_p,
-                            boundaries=boundaries)
-            
-            # Wyciągamy predykcję ze słownika
-            probs = outputs["probs"] if isinstance(outputs, dict) else (outputs[0] if isinstance(outputs, (list, tuple)) else outputs)
-            preds = torch.argmax(probs, dim=1)
-
-            # Spłaszczanie
-            preds = preds.view(-1)
-            targets = targets.view(-1)
-
-            # Statystyki
-            total_acc += (preds == targets).sum().item()
-            total_cer += calculate_cer(preds, targets, encoder) * targets.size(0)
-            total_samples += targets.size(0)
-
-    if total_samples == 0:
-        print("Brak danych ze zbioru Hard (same puste batche).")
-        return 0.0, 0.0
-
-    return total_cer / total_samples, (total_acc / total_samples) * 100
+    
+def _edge_erasing(img, *, p: float = 0.3, scale: tuple[float, float] = (0.04, 0.1), max_clip_px: int = 4, min_ink_w: int = 16, min_keep_ratio: float = 0.85, max_row_loss: float = 0.45, ink_thresh: float = 0.15):
+    """ Symuluje zbyt ciasne pionowe cięcie CTC (lewa/prawa krawędź) z ochroną wąskich znaków i diakrytyków. """
+    if torch.rand(1).item() >= p or img.ndim != 3:
+        return img
+    _, h, w = img.shape
+    if h < 8 or w < min_ink_w:
+        return img
+    ink = img.amax(dim=0) > ink_thresh
+    cols = torch.nonzero(ink.any(dim=0), as_tuple=False).squeeze(1)
+    if cols.numel() < 2:
+        return img
+    x0, x1 = int(cols[0].item()), int(cols[-1].item())
+    ink_w = x1 - x0 + 1
+    if ink_w < min_ink_w:
+        return img
+    clip_w = max(1, min(max_clip_px, int(round(ink_w * torch.empty(1).uniform_(scale[0], scale[1]).item()))))
+    if clip_w >= ink_w:
+        return img
+    is_left = torch.rand(1).item() < 0.5
+    cut_l, cut_r = (x0, x0 + clip_w) if is_left else (x1 - clip_w + 1, x1 + 1)
+    strip = ink[:, cut_l:cut_r]
+    ink_total, ink_cut = float(ink.sum().item()), float(strip.sum().item())
+    if ink_cut <= 0.0 or (ink_total - ink_cut) < min_keep_ratio * ink_total:
+        return img
+    row_cut = strip.sum(dim=1)
+    has_cut = row_cut > 0
+    if float((row_cut[has_cut].float() / ink.sum(dim=1)[has_cut].float().clamp_min(1.0)).max().item()) > max_row_loss:
+        return img
+    img_erased = img.clone()
+    if is_left:
+        img_erased[:, :, :cut_r] = 0.0
+    else:
+        img_erased[:, :, cut_l:] = 0.0
+    return img_erased
 
 
-def extract_crnn_hard_cases(model, loader, device, encoder, output_dir, confidence_threshold=0.85):
-    """ Przechodzi przez zbiór danych, analizuje predykcje i zapisuje wycinki znaków,
-        które model błędnie zaklasyfikował, lub co, do których miał niską pewność (Hard-Negative Mining). """
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
-
-    model.eval()
-    saved_count = 0
-
-    with torch.no_grad():
-        for batch in tqdm(loader, desc="Ekstrakcja Hard Cases", leave=False):
-            batch_cuda = [b.to(device) if torch.is_tensor(b) else b for b in batch]
-
-            inputs = batch_cuda[0]
-            targets = batch_cuda[1]
-            boundaries = batch_cuda[3] if len(batch_cuda) > 3 else None
-            context_vecs = batch_cuda[4] if len(batch_cuda) > 4 else None
-            confs = batch_cuda[5] if len(batch_cuda) > 5 else None
-            crnn_p = batch_cuda[6] if len(batch_cuda) > 6 else None
-
-            # Wyciągamy predykcje ze słownika
-            outputs = model(inputs, word_context=context_vecs, confidence=confs, crnn_probs=crnn_p, boundaries=boundaries)
-            probs = outputs["probs"] if isinstance(outputs, dict) else (outputs[0] if isinstance(outputs, (list, tuple)) else outputs)
-
-            # Obliczanie pewności (Softmax)
-            softmax_probs = torch.softmax(probs, dim=1)
-            max_probs, preds = torch.max(softmax_probs, dim=1)
-
-            preds = preds.view(-1)
-            targets = targets.view(-1)
-            max_probs = max_probs.view(-1)
-
-            # Iteracja po elementach batcha i filtracja
-            for i in range(inputs.size(0)):
-                is_incorrect = preds[i] != targets[i]
-                is_uncertain = max_probs[i].item() < confidence_threshold
-
-                if is_incorrect or is_uncertain:
-                    # Wyciągamy obraz do formatu numpy (odwracamy ewentualną normalizację, jeśli była w zakresie 0-1)
-                    img_tensor = inputs[i].cpu().squeeze()
-                    img_numpy = img_tensor.numpy()
-
-                    if img_numpy.max() <= 1.0:
-                        img_numpy = (img_numpy * 255).astype(np.uint8)
-
-                    true_char = encoder.decode(int(targets[i].item()))
-                    pred_char = encoder.decode(int(preds[i].item()))
-
-                    # Zabezpieczenie nazw plików przed znakami niedozwolonymi w Windows
-                    safe_true = "".join([c if c.isalnum() else f"_{ord(c)}_" for c in true_char])
-                    safe_pred = "".join([c if c.isalnum() else f"_{ord(c)}_" for c in pred_char])
-
-                    filename = f"hard_{saved_count:05d}_T_{safe_true}_P_{safe_pred}_conf_{max_probs[i].item():.2f}.png"
-                    filepath = os.path.join(output_dir, filename)
-
-                    cv.imwrite(filepath, img_numpy)
-                    saved_count += 1
-
-    print(f"Wyodrębniono i zapisano {saved_count} trudnych przypadków do folderu: {output_dir}")
-    return saved_count
+def _neighbor_stroke_bleeding(img, *, p: float = 0.45, max_thickness: int = 3):
+    """ Symuluje fragmenty sąsiednich liter na lewej lub prawej krawędzi wycinka CRNN. """
+    if torch.rand(1).item() > p:
+        return img
+    out = img.clone()
+    _, h, w = out.shape
+    if h < 16 or w < 16:
+        return out
+    mode = int(torch.randint(0, 5, (1,)).item())
+    for side in ([0, 1] if mode == 4 else [mode % 2]):
+        y0 = int(torch.randint(4, max(5, h - 14), (1,)).item())
+        stroke_h = int(torch.randint(10, max(11, min(36, h - y0)), (1,)).item())
+        ys = torch.arange(y0, y0 + stroke_h, device=out.device, dtype=torch.long)
+        base_x = float(torch.randint(0, 5, (1,)).item()) if side == 0 else float(torch.randint(w - 6, w - 1, (1,)).item())
+        slope = float(torch.empty(1).uniform_(-0.22, 0.22).item())
+        curve = float(torch.empty(1).uniform_(-0.008, 0.008).item())
+        dy = ys.to(torch.float32) - (y0 + stroke_h * 0.5)
+        xs = torch.round(base_x + slope * dy + curve * (dy ** 2)).long().clamp(0, w - 1)
+        thick = int(torch.randint(1, max_thickness + 1, (1,)).item())
+        ink_val = torch.tensor(float(torch.empty(1).uniform_(0.35, 0.92).item()), device=out.device, dtype=out.dtype)
+        for dt in range(thick):
+            x_idx = (xs + dt).clamp(0, w - 1)
+            out[:, ys, x_idx] = torch.maximum(out[:, ys, x_idx], ink_val)
+    return torch.clamp(out, 0.0, 1.0)
 
 
-def load_samples_from_folders(root_path, encoder):
-    """ Wczytuje obrazy z podfolderów, ignorując tylko uszkodzone pliki. """
-    samples = []
-    if not os.path.exists(root_path):
-        print(f"[{now()}] Ścieżka nie istnieje: {root_path}")
-        return samples
+def _adaptive_stroke_thickness(img, *, p: float = 0.4, strength_range: tuple[float, float] = (0.2, 0.55)):
+    """ Adaptacyjnie zmienia grubość kreski względem gęstości atramentu (chroni cienkie pismo przed erozją). """
+    if torch.rand(1).item() > p:
+        return img
+    ink_density = (img > 0.15).float().mean().item()
+    strength = torch.empty(1).uniform_(strength_range[0], strength_range[1]).item()
+    if ink_density < 0.07:
+        do_dilate = True
+    elif ink_density > 0.22:
+        do_dilate = False
+    else:
+        do_dilate = torch.rand(1).item() < 0.5
+        strength *= 0.8
+    if do_dilate:
+        local_avg = func.avg_pool2d(img, kernel_size=3, stride=1, padding=1)
+        clean_ink = torch.where(local_avg > 0.09, img, torch.zeros_like(img))
+        morph = func.max_pool2d(clean_ink, kernel_size=3, stride=1, padding=1)
+    else:
+        morph = -func.max_pool2d(-img, kernel_size=3, stride=1, padding=1)
+    return torch.clamp((1.0 - strength) * img + strength * morph, 0.0, 1.0)
 
-    for label in os.listdir(root_path):
-        folder_path = os.path.join(root_path, label)
-        if os.path.isdir(folder_path):
-            char_idx = encoder.encode(label)
-            if char_idx is None:
+
+def _faint_ink_aug(img, *, hm_s: float = 1.0):
+    """ Symuluje słaby/przerywany tusz dla wejścia (C, H, W) float32 z potoku v2. """
+    if not isinstance(img, torch.Tensor) or img.ndim != 3:
+        return img
+    x4 = img.as_subclass(torch.Tensor).unsqueeze(0).float().clamp(0.0, 1.0)
+    dev, s = x4.device, float(hm_s)
+
+    def _u(lo: float, hi: float) -> float:
+        return float(torch.empty(1, device=dev).uniform_(lo, hi).item())
+
+    orig_max = float(x4.max().item())
+    eroded = -func.max_pool2d(-x4, kernel_size=3, stride=1, padding=1)
+    alpha = _u(0.20, min(0.80, max(0.30, 0.55 * s)))
+    out = ((1.0 - alpha) * x4 + alpha * eroded).clamp(0.0, 1.0).pow(_u(1.10, 1.10 + 0.70 * s))
+
+    gh = int(torch.randint(3, 6, (1,), device=dev).item())
+    gw = int(torch.randint(3, 6, (1,), device=dev).item())
+    coarse = torch.empty((x4.shape[0], 1, gh, gw), dtype=torch.float32, device=dev).uniform_(max(0.15, 0.40 - 0.18 * s), 1.0)
+    fade_mask = func.interpolate(coarse, size=x4.shape[-2:], mode="bilinear", align_corners=False)
+    out = out * fade_mask * _u(max(0.30, 0.60 - 0.20 * s), 0.85)
+
+    if orig_max > 0.05:
+        cur_max = float(out.max().item())
+        min_peak = min(orig_max, max(0.25, orig_max * 0.40))
+        if 1e-4 < cur_max < min_peak:
+            out = out * (min_peak / cur_max)
+        elif cur_max <= 1e-4:
+            out = x4 * 0.5
+    return out.clamp(0.0, 1.0).squeeze(0)
+
+def _clamp_unit_image(img):
+        """ Ogranicza piksele do [0, 1]. """
+        return img.clamp(0.0, 1.0)
+
+def build_stage_transforms(hm_aug_scale: float = 1.0, pure_val_uncertainty: float | None = None) -> dict:
+    """Buduje zestaw transformacji fazowych dla PURE, HARD_MINING i FINE_TUNE."""
+    hm_s = float(np.clip(hm_aug_scale, 0.3, 1.5))
+
+    def _pipe(augs: list, emnist_uint8: bool = False,
+              pre_resize: list | None = None, clamp: bool = False):
+        steps = [v2.ToImage()]
+        if emnist_uint8:
+            steps.append(v2.ToDtype(torch.uint8, scale=False))
+        if pre_resize:
+            steps += pre_resize
+        steps += [
+            v2.Resize(IMAGE_SIZE, interpolation=v2.InterpolationMode.BILINEAR, antialias=True),
+            v2.ToDtype(torch.float32, scale=True),
+            *augs,
+        ]
+        if clamp:
+            steps.append(v2.Lambda(_clamp_unit_image))
+        steps.append(v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD))
+        return v2.Compose(steps)
+
+    def _profile(stroke=None, affine=None, persp=None, elastic=None,
+                 bleed=None, blur=None, erase=None, noise=None, *, faint=None):
+        """ Buduje listę augmentacji. Symuluje warianty pisma ręcznego i niedokładności wycinka CRNN,
+            żeby CapsNet uodparniał się na: różną grubość i słabość kreski (stroke, faint), obrót,
+            skalę, pochylenie i perspektywę (affine, persp), lokalne zniekształcenia kształtu (elastic),
+            fragmenty sąsiednich liter i zbyt ciasne cięcie (bleed, erase), rozmycie i szum (blur, noise). """
+        augs = []
+        if stroke:
+            augs.append(partial(_adaptive_stroke_thickness, p=stroke[0], strength_range=stroke[1]))
+        if affine:
+            augs.append(v2.RandomAffine(*affine, fill=0))
+        if persp:
+            augs.append(v2.RandomPerspective(*persp))
+        if elastic:
+            alpha, p, sigma = elastic
+            augs.append(v2.RandomApply([v2.ElasticTransform(alpha=alpha, sigma=sigma)], p=p))
+        if bleed:
+            augs.append(partial(_neighbor_stroke_bleeding, p=bleed[0], max_thickness=bleed[1]))
+        if blur:
+            sigma_range, p = blur
+            augs.append(v2.RandomApply([v2.GaussianBlur(kernel_size=3, sigma=sigma_range)], p=p))
+        if faint:
+            augs.append(partial(_faint_ink_aug, hm_s=faint))
+        if erase:
+            augs.append(partial(_edge_erasing, p=erase[0], scale=erase[1]))
+        if noise:
+            augs.append(v2.GaussianNoise(mean=0.0, sigma=noise))
+        return augs
+
+    # Profile standardowe, dla Main, Fine-Tune i PURE, z różnymi poziomami augmentacji i losowości
+    MAIN = _profile(
+        stroke=(0.60, (0.20, 0.55)),
+        affine=(12.0, (0.07, 0.07), (0.84, 1.12), 12.0),   # degrees, translate, scale, shear
+        persp=(0.18, 0.30),
+        elastic=(12.0, 0.30, 3.5),
+        bleed=(0.40, 3),
+        blur=((0.1, 1.2), 0.25),
+        erase=(0.30, (0.02, 0.10)),
+        noise=0.018,
+    )
+    FT = _profile(
+        stroke=(0.45, (0.12, 0.40)),
+        affine=(6.0, (0.10, 0.05), (0.88, 1.08), 6.0),
+        persp=(0.12, 0.20),
+        elastic=(8.0, 0.25, 3.2),
+        bleed=(0.35, 3),
+        erase=(0.25, (0.015, 0.08)),
+        noise=0.014,
+    )
+    PURE_MAIN = _profile(
+        stroke=(0.40, (0.12, 0.35)),
+        affine=(5.0, (0.06, 0.05), (0.88, 1.08), 5.0),
+        elastic=(8.0, 0.20, 3.2),
+        bleed=(0.15, 2),
+        erase=(0.10, (0.01, 0.04)),
+        noise=0.012,
+    )
+    PURE_FT = _profile(
+        stroke=(0.45, (0.12, 0.35)),
+        affine=(4.0, (0.06, 0.04), (0.90, 1.06), 4.0),
+        elastic=(6.5, 0.25, 3.0),
+        bleed=(0.25, 2),
+        erase=(0.15, (0.01, 0.04)),
+        noise=0.012,
+    )
+
+    # 3 profile HARD_MINING uodparniające model na trudne przypadki: lekki, słaby tusz i przesadzony kształt
+    HM_LIGHT = _profile(
+        stroke=(min(0.55, 0.30 * hm_s), (0.08 * hm_s, min(0.32, max(0.14, 0.22 * hm_s)))),
+        affine=(3.0 * hm_s, (0.04, 0.05), (0.92, 1.06), 3.5 * hm_s),
+        elastic=(5.0 * hm_s, min(0.35, 0.15 * hm_s), 3.2),
+        erase=(min(0.25, 0.10 * hm_s), (0.01, max(0.015, min(0.05, 0.03 * hm_s)))),
+    )
+    HM_FAINT = _profile(
+        affine=(5.0 * hm_s, (0.06, 0.07), (0.86, 1.08), 6.0 * hm_s),
+        blur=((0.15, 0.9), 0.35),
+        bleed=(min(0.45, 0.25 * hm_s), 2),
+        faint=hm_s,
+        erase=(min(0.40, 0.20 * hm_s), (0.015, max(0.025, min(0.08, 0.05 * hm_s)))),
+    )
+    HM_SHAPE = _profile(
+        stroke=(min(0.85, 0.55 * hm_s), (0.15 * hm_s, max(0.25, min(0.75, 0.55 * hm_s)))),
+        affine=(9.0 * hm_s, (0.08, 0.09),
+                (max(0.70, 0.80 - 0.05 * hm_s), min(1.22, 1.12 + 0.05 * hm_s)), 12.0 * hm_s),
+        persp=(min(0.32, 0.22 * hm_s), min(0.65, 0.45 * hm_s)),
+        elastic=(min(24.0, 16.0 * hm_s), min(0.85, 0.65 * hm_s), 3.0),
+        bleed=(min(0.70, 0.40 * hm_s), 3),
+        erase=(min(0.55, 0.25 * hm_s), (0.015, max(0.025, min(0.12, 0.08 * hm_s)))),
+    )
+
+    # Zwraca słownik transformacji dla różnych etapów treningu i walidacji, w tym PURE, HARD_MINING i FINE_TUNE
+    return {
+        "emnist_main": _pipe(MAIN, emnist_uint8=True,
+                             pre_resize=[v2.RandomApply([v2.JPEG(quality=(40, 85))], p=0.20)]),
+        "real_main":   _pipe(MAIN),
+        "pure_main":   _pipe(PURE_MAIN, clamp=True),
+        "emnist_ft":   _pipe(FT, emnist_uint8=True),
+        "real_ft":     _pipe(FT),
+        "pure_ft":     _pipe(PURE_FT, clamp=True),
+        "hard_mining": v2.RandomChoice(
+            [_pipe(HM_LIGHT, clamp=True), _pipe(HM_FAINT, clamp=True), _pipe(HM_SHAPE, clamp=True)],
+            p=[0.25, 0.50, 0.25],
+        ),
+        "emnist_eval": _pipe([], emnist_uint8=True),
+        "clean_eval":  _pipe([]),
+    }
+
+
+class DatasetSampling:
+    """ Deterministyczne podziały trening/walidacja, ekstrakcja etykiet oraz składowanie zbalansowanych loaderów. """
+    @staticmethod
+    def _hard_split_indices(count, seed=3407):
+        """ Deterministyczny podział próbek HARD na 90% treningowych i 10% walidacyjnych.
+            Przy co najmniej dwóch próbkach oba zbiory są niepuste; przy jednej nie tworzymy walidacji. """
+        if count <= 1:
+            return list(range(count)), []
+        train_len = max(1, min(count - 1, int(0.9 * count)))
+        train, val = torch.utils.data.random_split(
+            list(range(count)), [train_len, count - train_len],
+            generator=torch.Generator().manual_seed(seed),
+        )
+        return list(train.indices), list(val.indices)
+
+    @staticmethod
+    def split_pure_train_val(
+        full_ds_train,
+        full_ds_val,
+        seed: int = 3407,
+        val_ratio: float = 0.1,
+        balance_train: bool = False,
+    ):
+        """ Deterministyczny podział zbioru PURE na część treningową i walidacyjną. """
+        if full_ds_train is None or len(full_ds_train) == 0:
+            return None, None, [], []
+
+        if len(full_ds_train) == 1:
+            return full_ds_train, None, [0], []
+        rng = random.Random(seed)
+        raw_labels = _extract_dataset_labels(full_ds_train)
+        indices_by_class = defaultdict(list)
+        for idx, lbl in enumerate(raw_labels):
+            indices_by_class[int(lbl)].append(idx)
+        train_indices = []
+        val_indices = []
+        for lbl in sorted(indices_by_class.keys()):
+            cls_indices = list(indices_by_class[lbl])
+            rng.shuffle(cls_indices)
+            if len(cls_indices) >= 2:
+                n_val = max(1, min(len(cls_indices) - 1, int(round(val_ratio * len(cls_indices)))))
+                val_indices.extend(cls_indices[:n_val])
+                train_indices.extend(cls_indices[n_val:])
+            else:
+                train_indices.extend(cls_indices)
+
+        if not val_indices and len(train_indices) > 1:
+            val_indices.append(train_indices.pop())
+
+        if balance_train and train_indices:
+            train_counts = Counter(int(raw_labels[i]) for i in train_indices)
+            max_cls_count = max(train_counts.values()) if train_counts else 1
+            final_train_indices = []
+            for idx in train_indices:
+                cls_cnt = max(1, train_counts[int(raw_labels[idx])])
+                repeat_factor = min(4, max(1, int(round((max_cls_count / cls_cnt) ** 0.5))))
+                final_train_indices.extend([idx] * repeat_factor)
+            rng.shuffle(final_train_indices)
+        else:
+            final_train_indices = list(train_indices)
+            rng.shuffle(final_train_indices)
+        ds_train = torch.utils.data.Subset(full_ds_train, final_train_indices) if final_train_indices else None
+        ds_val = (
+            torch.utils.data.Subset(full_ds_val, val_indices)
+            if (full_ds_val is not None and len(val_indices) > 0)
+            else None
+        )
+        return ds_train, ds_val, final_train_indices, val_indices
+
+    @staticmethod
+    def _extract_dataset_labels(dataset) -> np.ndarray:
+        """ Ekstrahuje etykiety klas bez dekodowania obrazów i uruchamiania augmentacji. """
+        curr = dataset
+
+        if isinstance(curr, ConcatDataset):
+            if not curr.datasets:
+                return np.empty(0, dtype=np.int64)
+            return np.concatenate([_extract_dataset_labels(sub_ds) for sub_ds in curr.datasets])
+
+        if isinstance(curr, torch.utils.data.Subset):
+            parent_labels = _extract_dataset_labels(curr.dataset)
+            return parent_labels[np.asarray(curr.indices, dtype=np.int64)]
+
+        if isinstance(curr, EMNISTWithContext):
+            return curr.class_labels()
+
+        if isinstance(curr, (PHSFDataset, PunctuationFolderDataset)):
+            return np.array([int(lbl) for _, lbl in curr.samples], dtype=np.int64)
+
+        if isinstance(curr, HardCharsDataset):
+            return np.array([int(lbl) for _, _, lbl in curr.samples], dtype=np.int64)
+
+        return np.array([int(curr[i][1]) for i in range(len(curr))], dtype=np.int64)
+
+    @staticmethod
+    def compute_class_balanced_weights(datasets_with_shares, num_classes: int, power: float = 0.5) -> list[float]:
+        """ Łączy docelowe udziały zbiorów z wygładzoną odwrotnością częstości klas (1 / count**power). """
+        active = [(ds, float(share)) for ds, share in datasets_with_shares if ds is not None and len(ds) > 0 and share > 0.0]
+        if not active:
+            return []
+        total_share = sum(share for _, share in active)
+        all_weights = []
+
+        for ds, share in active:
+            norm_share = share / total_share
+            labels = _extract_dataset_labels(ds)
+            # Nie pozwalamy błędnej etykiecie wskazać innej klasy lub wyjść poza tablicę wag.
+            if np.any((labels < 0) | (labels >= num_classes)):
+                raise ValueError("Etykiety zbioru są poza zakresem klas CapsNet.")
+            counts = np.bincount(labels, minlength=num_classes).astype(np.float64)
+            counts = np.maximum(counts, 1.0)
+            raw_w = 1.0 / np.power(counts[labels], power)
+            raw_sum = float(raw_w.sum())
+            scaled_w = raw_w * (norm_share / max(raw_sum, 1e-12))
+            all_weights.extend(scaled_w.tolist())
+
+        return all_weights
+
+
+# Zgodność z dotychczasowymi importami i wywołaniami.
+_hard_split_indices = DatasetSampling._hard_split_indices
+split_pure_train_val = DatasetSampling.split_pure_train_val
+_extract_dataset_labels = DatasetSampling._extract_dataset_labels
+compute_class_balanced_weights = DatasetSampling.compute_class_balanced_weights
+
+class TrainingPipeline:
+    """ Obsługuje konfigurację optymalizatora, wznowienie checkpointów oraz fazy MAIN, FINE_TUNE i HARD_MINING. """
+    @staticmethod
+    def build_differential_param_groups(
+        model: nn.Module,
+        base_lr: float,
+        weight_decay: float,
+        backbone_lr_mult: float = 0.25,
+        extra_params=None,
+    ) -> list[dict]:
+        """ Dzieli trenowalne parametry na 4 grupy: pełny LR dla kapsuł/routingu/głowic,
+            niższy LR dla ekstraktora cech oraz zerowy weight_decay dla biasów i tensorów <= 1D. """
+        safe_mult = float(np.clip(backbone_lr_mult, 0.05, 1.0))
+        backbone_lr = float(base_lr) * safe_mult
+        backbone_prefixes = ("stn.", "backbone.", "primary.", "primary_caps.", "feature_extractor.")
+        head_decay, head_no_decay, backbone_decay, backbone_no_decay = [], [], [], []
+        seen_param_ids = set()
+
+        for raw_name, param in model.named_parameters():
+            if not param.requires_grad or id(param) in seen_param_ids:
                 continue
+            seen_param_ids.add(id(param))
+            clean_name = raw_name.removeprefix("_orig_mod.").removeprefix("module.")
+            is_backbone = clean_name.startswith(backbone_prefixes)
+            is_no_decay = (param.ndim <= 1) or clean_name.endswith(".bias")
 
-            for img_name in os.listdir(folder_path):
-                if img_name.lower().endswith(('.png', '.jpg', '.jpeg')):
-                    img_path = os.path.join(folder_path, img_name)
-                    try:
-                        # Otwieramy i wymuszamy wczytanie
-                        with Image.open(img_path) as img_raw:
-                            img = img_raw.convert('L')
-                            # Kopiujemy do pamięci, by zamknąć plik
-                            samples.append((img.copy(), char_idx))
+            if is_backbone and is_no_decay:
+                backbone_no_decay.append(param)
+            elif is_backbone:
+                backbone_decay.append(param)
+            elif is_no_decay:
+                head_no_decay.append(param)
+            else:
+                head_decay.append(param)
 
-                    except (UnidentifiedImageError, IOError) as e:
-                        # Logujemy tylko realne problemy z obrazem
-                        print(f"[{now()}] Pominęto uszkodzony plik {img_name}: {e}")
-                        continue
-    return samples
+        if extra_params is not None:
+            for param in extra_params:
+                if not param.requires_grad or id(param) in seen_param_ids:
+                    continue
+                seen_param_ids.add(id(param))
+                (head_no_decay if param.ndim <= 1 else head_decay).append(param)
 
+        groups = (
+            ("head_decay", head_decay, float(base_lr), float(weight_decay)),
+            ("head_no_decay", head_no_decay, float(base_lr), 0.0),
+            ("backbone_decay", backbone_decay, backbone_lr, float(weight_decay)),
+            ("backbone_no_decay", backbone_no_decay, backbone_lr, 0.0),
+        )
+        return [
+            dict(params=params, lr=group_lr, weight_decay=decay, group_name=name)
+            for name, params, group_lr, decay in groups if params
+        ]
 
-class FocalLoss(nn.Module):
-    """ Implementacja funkcji straty Focal Loss.
-        Rozwiązuje problem niezbalansowanych klas i wymusza na sieci skupienie się na najtrudniejszych przypadkach.
-        Dynamicznie redukuje wagę błędu dla próbek, które model rozpoznaje już z dużą pewnością,
-        zapobiegając ich dominacji podczas aktualizacji gradientów. """
-    def __init__(self, alpha=1, gamma=2, reduction='mean'):
-        super().__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-        self.reduction = reduction
-
-    def forward(self, inputs, targets):
-        ce_loss = func.cross_entropy(inputs, targets, reduction='none')
-        pt = torch.exp(-ce_loss)
-        focal_loss = self.alpha * (1 - pt) ** self.gamma * ce_loss
-
-        if self.reduction == 'mean':
-            return focal_loss.mean()
-        return focal_loss.sum()
-
-
-def setup_optimizer_and_scheduler(model, train_loader, epochs, max_lr=1e-3):
-    """ Konfiguruje optymalizator AdamW oraz harmonogram stopy uczenia OneCycleLR.
-        Metoda One Cycle pozwala na osiągnięcie zjawiska super-konwergencji. Algorytm najpierw płynnie
-        zwiększa stopę uczenia, co pozwala modelowi na szybkie wyrwanie się z suboptymalnych, lokalnych minimów.
-        Następnie przez resztę treningu stopa uczenia jest wygaszana, co pozwala dokładnie osiąść w stabilnym,
-        płaskim minimum funkcji straty. """
-    optimizer = torch.optim.AdamW(model.parameters(), lr=max_lr / 10, weight_decay=1e-4)
-
-    scheduler = OneCycleLR(
-        optimizer,
-        max_lr=max_lr,
-        steps_per_epoch=len(train_loader),
-        epochs=epochs,
-        pct_start=0.3,  # 30% czasu na rozgrzewkę
-        anneal_strategy='cos',  # Płynne wygaszanie cosinusoidalne
-        div_factor=10.0,
-        final_div_factor=100.0
-    )
-    return optimizer, scheduler
-
-
-def train_and_save(
-    model,
-    train_loader,
-    val_loader,
-    num_classes,
-    device,
-    epochs_to_run,
-    save_path,
-    zone_map,
-    crnn_weights,
-    num_iterations,
-    lr,
-    phase_name="main",
-    checkpoint_dict=None,
-):
-    """ Realizuje wieloetapowy proces uczenia i adaptacji modelu CapsNet w kaskadowym potoku HTR. """
-    if not hasattr(train_and_save, "loader_pure_val"):
-        train_and_save.loader_pure_val = None
-    if not hasattr(train_and_save, "loader_hard_val"):
-        train_and_save.loader_hard_val = None
-
-    start_epoch = 0
-    patience_counter = 0
-    max_patience = 3
-    best_val_cer = (
-        checkpoint_dict.get("best_val_cer", 1.0)
-        if checkpoint_dict and checkpoint_dict.get("phase") == phase_name
-        else 1.0
-    )
-    best_loss = (
-        checkpoint_dict.get("best_loss", float("inf"))
-        if checkpoint_dict and checkpoint_dict.get("phase") == phase_name
-        else float("inf")
-    )
-
-    encoder = CharLabelEncoder()
-
-    zone_lookup = None
-    if zone_map is not None:
-        zone_lookup = torch.tensor(
-            [zone_map.get(i, 1) for i in range(num_classes)],
-            device=device,
-            dtype=torch.long,
+    @staticmethod
+    def _build_scheduler(optimizer, warmup_start_factor, warmup_steps, decay_steps, safe_eta_min):
+        """ Tworzy harmonogram uczenia z liniowym rozgrzewaniem i kosinusoidalnym wygaszaniem. """
+        warmup_sch = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=warmup_start_factor, end_factor=1.0, total_iters=warmup_steps
+        )
+        cosine_sch = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=decay_steps, eta_min=safe_eta_min)
+        return torch.optim.lr_scheduler.SequentialLR(
+            optimizer, schedulers=[warmup_sch, cosine_sch], milestones=[warmup_steps]
         )
 
-    """ Inicjalizacja strat, w fazie MAIN używamy UncertaintyAwareMarginLoss, żeby uwzględnić niepewność w predykcjach,
-        a w fazie HARD_MINING CapsNetLoss, żeby uwzględnić rekonstrukcję i kontrastowe straty. """
-    if phase_name == "MAIN":
-        criterion_char = UncertaintyAwareMarginLoss(
-            num_classes=num_classes, device=device, smoothing=SMOOTHING
-        ).to(device)
-    else:
+    @staticmethod
+    def _compare_and_select_checkpoint(model, save_path: str, phase_name: str):
+        """ Weryfikuje checkpoint bieżącej fazy względem najlepszego z poprzedniej fazy i zapisuje zwycięzcę do save_path. """
+        curr_best_path = save_path.replace(".pth", f"_{phase_name.lower()}_best.pth")
+        ft_best_path = save_path.replace(".pth", "_fine_tune_best.pth")
+        main_best_path = save_path.replace(".pth", "_main_best.pth")
+        prev_best_path = (
+            main_best_path if phase_name == "FINE_TUNE"
+            else (ft_best_path if os.path.exists(ft_best_path) else main_best_path) if phase_name == "HARD_MINING"
+            else None
+        )
+
+        def _pair_score(prev_c, curr_c):
+            w_pair = (0.45, 0.55) if phase_name == "FINE_TUNE" else (0.85, 0.15)
+            for keys, weights in (
+                (("pure_val_cer", "emnist_val_cer"), w_pair),
+                (("pure_val_cer",), (1.0,)),
+                (("emnist_val_cer",), (1.0,)),
+            ):
+                p_vals, c_vals = [prev_c.get(k) for k in keys], [curr_c.get(k) for k in keys]
+                if all(v is not None and not isinstance(v, bool) for v in p_vals + c_vals):
+                    return (
+                        sum(w * float(v) for w, v in zip(weights, p_vals)),
+                        sum(w * float(v) for w, v in zip(weights, c_vals)),
+                    )
+            return None, None
+
+        prev_ckpt = (
+            torch.load(prev_best_path, map_location="cpu", weights_only=False)
+            if prev_best_path and os.path.exists(prev_best_path) else None
+        )
+        curr_ckpt = (
+            torch.load(curr_best_path, map_location="cpu", weights_only=False)
+            if os.path.exists(curr_best_path) else None
+        )
+        prev_ok = isinstance(prev_ckpt, dict) and "model_state" in prev_ckpt
+        curr_ok = isinstance(curr_ckpt, dict) and "model_state" in curr_ckpt
+
+        chosen_ckpt = None
+        if prev_ok and curr_ok:
+            prev_score, curr_score = _pair_score(prev_ckpt, curr_ckpt)
+            keep_previous = (
+                prev_score is not None
+                and np.isfinite(prev_score)
+                and (not np.isfinite(curr_score) or curr_score > prev_score + 1e-6)
+            )
+            chosen_ckpt = prev_ckpt if keep_previous else curr_ckpt
+            if keep_previous:
+                os.remove(curr_best_path)
+                tqdm.write(
+                    f"[{now()}] Faza {phase_name} pogorszyła metryki referencyjne — "
+                    f"przywrócono {os.path.basename(prev_best_path)} do {os.path.basename(save_path)}."
+                )
+            else:
+                tqdm.write(
+                    f"[{now()}] Faza {phase_name} nie pogorszyła metryk referencyjnych — "
+                    f"zachowano {os.path.basename(curr_best_path)} jako najlepszy."
+                )
+        elif curr_ok:
+            chosen_ckpt = curr_ckpt
+        elif prev_ok:
+            chosen_ckpt = prev_ckpt
+
+        if chosen_ckpt is not None:
+            model.load_state_dict(chosen_ckpt["model_state"], strict=False)
+            if save_path:
+                torch.save(chosen_ckpt, save_path)
+        del prev_ckpt, curr_ckpt, chosen_ckpt
+
+    @staticmethod
+    def _load_checkpoint(path, map_location="cpu", failed_paths=None):
+        """ Próbuje wczytać checkpoint z obsługą wyjątków i logowaniem. """
+        # Najpierw sprawdzamy, czy plik istnieje i nie jest pusty, aby uniknąć błędów przy torch.load
+        if not path:
+            return None
+        try:
+            if not os.path.isfile(path):
+                return None
+            if os.path.getsize(path) == 0:
+                if failed_paths is not None:
+                    failed_paths.add(path)
+                tqdm.write(f"[{now()}] Pomijam pusty plik checkpointu (0 B): {os.path.basename(path)}")
+                return None
+            # Zwracamy wczytany checkpoint, mapując go na określone urządzenie (domyślnie CPU)
+            return torch.load(path, map_location=map_location, weights_only=False)
+
+        # Logujemy różne wyjątki, które mogą wystąpić podczas wczytywania checkpointu, i dodajemy ścieżkę do failed_paths, jeśli jest podana
+        except MemoryError:
+            raise
+        except (FileNotFoundError, IsADirectoryError) as e:
+            if failed_paths is not None:
+                failed_paths.add(path)
+            tqdm.write(f"[{now()}] Niedostępny plik checkpointu {os.path.basename(path)} ({type(e).__name__}): {e}")
+        except PermissionError as e:
+            if failed_paths is not None:
+                failed_paths.add(path)
+            tqdm.write(f"[{now()}] Brak uprawnień do odczytu {os.path.basename(path)} ({type(e).__name__}): {e}")
+        except OSError as e:
+            if failed_paths is not None:
+                failed_paths.add(path)
+            tqdm.write(f"[{now()}] Błąd I/O podczas odczytu {os.path.basename(path)} ({type(e).__name__}): {e}")
+        except (ModuleNotFoundError, AttributeError, ValueError, TypeError) as e:
+            if failed_paths is not None:
+                failed_paths.add(path)
+            tqdm.write(f"[{now()}] Niezgodny format serializacji {os.path.basename(path)} ({type(e).__name__}): {e}")
+        except RuntimeError as e:
+            if failed_paths is not None:
+                failed_paths.add(path)
+            tqdm.write(f"[{now()}] Błąd PyTorch przy odczycie {os.path.basename(path)} ({type(e).__name__}): {e}")
+        return None
+
+    @staticmethod
+    def train_and_save(
+        model,
+        train_loader,
+        val_loader,
+        num_classes,
+        device,
+        epochs_to_run,
+        save_path,
+        zone_map,
+        crnn_weights,
+        num_iterations,
+        lr,
+        phase_name="MAIN",
+        checkpoint_dict=None,
+    ):
+        """ Realizuje wieloetapowy proces uczenia i adaptacji modelu CapsNet w kaskadowym potoku HTR. """
+        phase_name = str(phase_name).upper()
+        for attr in ("loader_pure_val", "loader_hard_val"):
+            if not hasattr(TrainingPipeline.train_and_save, attr):
+                setattr(TrainingPipeline.train_and_save, attr, None)
+
+        start_epoch, patience_counter = 0, 0
+        max_patience = 5 if phase_name == "MAIN" else 4
+        same_phase_ckpt = (
+            isinstance(checkpoint_dict, dict)
+            and str(checkpoint_dict.get("phase") or "").upper() == phase_name
+        )
+        best_val_cer = (
+            float(checkpoint_dict["best_val_cer"])
+            if same_phase_ckpt and checkpoint_dict.get("best_val_cer") is not None else 1.0
+        )
+        best_loss = (
+            float(checkpoint_dict["best_loss"])
+            if same_phase_ckpt and checkpoint_dict.get("best_loss") is not None else float("inf")
+        )
+        encoder = CharLabelEncoder()
+        curr_best_path = save_path.replace(".pth", f"_{phase_name.lower()}_best.pth")
+
+        # MAIN: czysta strata marginesowa; FINE_TUNE/HARD_MINING: lekka rekonstrukcja i kalibracja pewności
+        recon_w, smooth = {"MAIN": (0.0, SMOOTHING), "FINE_TUNE": (0.08, 0.04)}.get(phase_name, (0.05, 0.04))
         criterion_char = CapsNetLoss(
             num_classes=num_classes,
-            device=device,
+            reconstruction_weight=recon_w,
             crnn_weights=crnn_weights,
-            smoothing=SMOOTHING,
+            smoothing=smooth,
         ).to(device)
+        criterion_zone = nn.CrossEntropyLoss().to(device)
+        model.freeze_backbone() if phase_name == "HARD_MINING" else model.unfreeze_backbone()
 
-    criterion_zone = nn.CrossEntropyLoss().to(device)
+        # Różnicowy LR (niższy dla ekstraktora cech) i harmonogram warmup + cosine
+        bb_mult = 0.25 if phase_name == "MAIN" else 0.15
+        param_groups = TrainingPipeline.build_differential_param_groups(
+            model, lr, WEIGHT_DECAY, bb_mult, list(criterion_char.parameters())
+        )
+        steps_per_epoch = min(len(train_loader), STEPS_PER_EPOCH)
+        updates_per_epoch = max(1, (steps_per_epoch + ACCUMULATION_STEPS - 1) // ACCUMULATION_STEPS)
+        total_updates = max(1, epochs_to_run * updates_per_epoch)
+        warmup_start_factor = 0.10
+        warmup_steps = max(1, min(max(1, total_updates - 1), int(round(0.04 * total_updates))))
+        decay_steps = max(1, total_updates - warmup_steps)
+        safe_eta_min = min(1e-7, min(pg["lr"] for pg in param_groups) * 0.05)
 
-    # Zarządzanie zamrażaniem Backbone w fazie HARD_MINING
-    if phase_name == "HARD_MINING":
-        model.freeze_backbone()
-    else:
-        model.unfreeze_backbone()
+        def _reset_opt_sched():
+            opt = torch.optim.AdamW([dict(g) for g in param_groups], lr=lr, weight_decay=WEIGHT_DECAY)
+            return opt, TrainingPipeline._build_scheduler(opt, warmup_start_factor, warmup_steps, decay_steps, safe_eta_min)
 
-    # Optymalizator zbiera tylko te parametry, które mają requires_grad = True
-    params = [p for p in model.parameters() if p.requires_grad] + list(
-        criterion_char.parameters()
-    )
-    optimizer = torch.optim.Adam(params, lr=lr, weight_decay=WEIGHT_DECAY)
+        optimizer, scheduler = _reset_opt_sched()
+        if same_phase_ckpt:
+            try:
+                raw_epoch = checkpoint_dict.get("epoch")
+                opt_state = checkpoint_dict.get("optimizer_state")
+                if raw_epoch is None or int(raw_epoch) < 0 or not isinstance(opt_state, dict) or not opt_state:
+                    raise ValueError("Nieprawidłowy epoch lub brak optimizer_state w checkpoincie.")
+                optimizer.load_state_dict(opt_state)
+                for state in optimizer.state.values():
+                    for k, v in state.items():
+                        if torch.is_tensor(v):
+                            state[k] = v.to(device)
+                start_epoch = int(raw_epoch) + 1
+                sched_state = checkpoint_dict.get("scheduler_state")
+                loaded_sched = False
+                if isinstance(sched_state, dict) and sched_state:
+                    try:
+                        scheduler.load_state_dict(sched_state)
+                        loaded_sched = True
+                    except (RuntimeError, KeyError, ValueError, TypeError):
+                        pass
+                if not loaded_sched:
+                    for pg, orig_pg in zip(optimizer.param_groups, param_groups):
+                        pg["lr"] = orig_pg["lr"]
+                        pg.pop("initial_lr", None)
+                    scheduler = TrainingPipeline._build_scheduler(
+                        optimizer, warmup_start_factor, warmup_steps, decay_steps, safe_eta_min
+                    )
+                    for _ in range(min(start_epoch * updates_per_epoch, total_updates)):
+                        scheduler.step()
+                tqdm.write(
+                    f"[{now()}] Wznowiono stan treningu ({phase_name}) od epoki {start_epoch + 1}/{epochs_to_run} "
+                    f"(LR: {optimizer.param_groups[0]['lr']:.2e})."
+                )
+            except (RuntimeError, KeyError, ValueError, TypeError, AttributeError) as e:
+                optimizer, scheduler = _reset_opt_sched()
+                start_epoch, best_val_cer, best_loss = 0, 1.0, float("inf")
+                tqdm.write(f"[{now()}] Reset stanu optymalizatora/schedulera. Błąd: {e}")
 
-    # Synchronizacja Schedulera z aktualizacjami wag
-    steps_per_epoch = min(len(train_loader), STEPS_PER_EPOCH)
-    updates_per_epoch = max(1, steps_per_epoch // ACCUMULATION_STEPS)
-    total_updates = epochs_to_run * updates_per_epoch
+        amp_dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else torch.float16
+        dropout_unlocked = phase_name != "MAIN" or start_epoch >= 2 or best_val_cer <= 0.15
+        scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
+        has_val_loader = val_loader is not None and len(val_loader) > 0
+        emnist_class_mask = build_emnist_class_mask(encoder, num_classes, device) if has_val_loader else None
 
-    # Warmup do 30% całego treningu, model na spokojnie szuka odpowiedniej drogi
-    warmup_steps = max(10, int(0.3 * total_updates))
-    decay_steps = max(1, total_updates - warmup_steps)
-
-    warmup_sch = torch.optim.lr_scheduler.LinearLR(
-        optimizer, start_factor=0.01, end_factor=1.0, total_iters=warmup_steps
-    )
-    cosine_sch = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=decay_steps, eta_min=1e-7
-    )
-    scheduler = torch.optim.lr_scheduler.SequentialLR(
-        optimizer, schedulers=[warmup_sch, cosine_sch], milestones=[warmup_steps]
-    )
-
-    # Wczytywanie stanu
-    start_epoch = 0
-    if checkpoint_dict and checkpoint_dict.get("phase") == phase_name:
-        try:
-            optimizer.load_state_dict(checkpoint_dict["optimizer_state"])
-            start_epoch = checkpoint_dict.get("epoch", -1) + 1
-
-            # Przesuwamy scheduler do odpowiedniego miejsca
-            for _ in range(start_epoch * updates_per_epoch):
+        def _optimizer_step():
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            prev_scale = scaler.get_scale() if scaler.is_enabled() else None
+            scaler.step(optimizer)
+            scaler.update()
+            if prev_scale is None:
                 scheduler.step()
-        except (RuntimeError, KeyError, ValueError) as e:
-            tqdm.write(
-                f"[{now()}] Reset stanu optymalizatora/schedulera. Błąd: {e}"
-            )
-            start_epoch = 0
-
-    # Konfiguracja MLflow
-    global HAS_MLFLOW
-
-    if HAS_MLFLOW:
-        try:
-            import os
-
-            os.environ["MLFLOW_ALLOW_FILE_STORE"] = "true"
-            mlflow.set_tracking_uri("file:///app/output_data/mlruns")
-            mlflow.set_experiment("CapsNet_Training_Phases")
-            run_context = mlflow.start_run(run_name=f"Phase_{phase_name}")
-            mlflow.log_params({
-                "phase": phase_name,
-                "epochs": epochs_to_run,
-                "batch_size": BATCH_SIZE,
-                "initial_lr": lr,
-            })
-        except ImportError:
-            print("MLflow nie jest zainstalowany. Wyłączam logowanie, kontynuuję trening!")
-            HAS_MLFLOW = False
-            run_context = contextlib.nullcontext()
-        except Exception as e:
-            print(f"Błąd MLflow: {e}. Wyłączam logowanie, kontynuuję trening!")
-            HAS_MLFLOW = False
-            run_context = contextlib.nullcontext()
-    else:
-        run_context = contextlib.nullcontext()
-
-    amp_dtype = (
-        torch.bfloat16
-        if torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-        else torch.float16
-    )
-
-    # Wyłączamy Dropout w fazie MAIN, dopóki nie osiągniemy 3. epoki lub nie uzyskamy wystarczającej jakości walidacji
-    dropout_unlocked = (
-        phase_name != "MAIN"
-        or start_epoch >= 2
-        or best_val_cer <= 0.15
-    )
-
-    with run_context:
-        scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
+            else:
+                new_scale = scaler.get_scale()
+                if new_scale > 0.0 and new_scale >= prev_scale:
+                    scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
 
         epoch_bar = epoch_progress_bar(
             range(start_epoch, epochs_to_run),
             total_epochs=epochs_to_run,
-            stage_name=f"CapsNet [{phase_name.upper()}]",
+            stage_name=f"CapsNet [{phase_name}]",
             initial=start_epoch,
         )
 
         for epoch in epoch_bar:
-            epoch_bar.set_description_str(
-                f"CapsNet [{phase_name.upper()}] | Epoka {epoch + 1}/{epochs_to_run}"
-            )
+            epoch_bar.set_description_str(f"CapsNet [{phase_name}] | Epoka {epoch + 1}/{epochs_to_run}")
             model.train()
-
-            # Bezwarunkowa aktywacja najpóźniej od 3. epoki
             if not dropout_unlocked and epoch >= 2:
                 dropout_unlocked = True
                 tqdm.write(f"[{now()}] Rozpoczęto 3. epokę MAIN — aktywacja Dropout.")
             model.set_dropout_state(dropout_unlocked)
 
-            running_loss = 0.0
+            running_loss, actual_steps, pending_accum_steps = 0.0, 0, 0
             loop = tqdm(
                 train_loader,
-                desc=f"[{phase_name.upper()}] Epoka {epoch + 1}",
+                desc=f"[{phase_name}] Epoka {epoch + 1}",
                 total=steps_per_epoch,
                 ncols=120,
+                position=1,
                 leave=False,
                 disable=False,
             )
-
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
 
             for i, batch in enumerate(loop):
                 if i >= steps_per_epoch:
                     break
-
-                batch_cuda = [
-                    b.to(device, non_blocking=True) if torch.is_tensor(b) else b
-                    for b in batch
-                ]
-                inputs, labels, zones, boundaries, context_vecs, confs, *rest = (
-                    batch_cuda
-                )
+                batch_cuda = [b.to(device, non_blocking=True) if torch.is_tensor(b) else b for b in batch]
+                inputs, labels, zones, boundaries, context_vecs, confs, *rest = batch_cuda
                 crnn_p = rest[0] if rest else None
+                lang_ids = rest[1] if len(rest) > 1 else None
 
-                if zone_lookup is not None:
-                    zones = zone_lookup[labels.long()]
+                drop_ctx = True if phase_name in ("MAIN", "FINE_TUNE") else (torch.rand(1).item() < 0.75)
+                model_ctx = None if drop_ctx else context_vecs
+                model_confs = None if drop_ctx else confs
+                model_crnn_p = None if drop_ctx else crnn_p
 
-                def forward_pass(in_p, lbl_p, ctx_p, conf_p, crnn_p, bnd_p):
-                    return model(
-                        in_p,
-                        lbl_p,
-                        word_context=ctx_p,
-                        confidence=conf_p,
-                        crnn_probs=crnn_p,
-                        boundaries=bnd_p,
+                with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
+                    outputs = model(
+                        inputs,
+                        labels,
+                        word_context=model_ctx,
+                        confidence=model_confs,
+                        crnn_probs=model_crnn_p,
+                        boundaries=boundaries,
+                        num_iterations=num_iterations,
+                        lang_id=lang_ids,
+                    )
+                probs = outputs["norms"].float()
+                z_logits = outputs["z_logits"].float()
+
+                sq_w = confs.float() if torch.is_tensor(confs) else confs
+                if phase_name == "MAIN":
+                    char_loss = criterion_char(probs, labels, source_quality_weight=sq_w)
+                else:
+                    recs = outputs["reconstruction"].float()
+                    certainty_preds = outputs["certainty"].float()
+                    crnn_conf = None
+                    if phase_name == "HARD_MINING" and torch.is_tensor(crnn_p):
+                        crnn_p_f32 = crnn_p.float()
+                        has_crnn = crnn_p_f32.sum(dim=-1) > 0.5
+                        if has_crnn.any():
+                            safe_targets = labels.long().clamp(0, crnn_p_f32.size(1) - 1).unsqueeze(1)
+                            target_prob = crnn_p_f32.gather(1, safe_targets).squeeze(1)
+                            crnn_conf = torch.where(has_crnn, target_prob, torch.ones_like(target_prob))
+
+                    char_loss = criterion_char(
+                        probs,
+                        labels,
+                        images=inputs.float(),
+                        reconstructions=recs,
+                        crnn_confidence=crnn_conf,
+                        certainty_preds=certainty_preds,
+                        source_quality_weight=sq_w,
                     )
 
-                in_cpy = inputs.detach().clone().requires_grad_(True)
+                zone_loss = criterion_zone(z_logits, zones.long())
+                total_loss = char_loss + 0.1 * zone_loss
+                loss = total_loss / ACCUMULATION_STEPS
 
-                with torch.autocast(device_type="cuda", dtype=amp_dtype):
-                    outputs = torch.utils.checkpoint.checkpoint(
-                        forward_pass,
-                        in_cpy,
-                        labels.detach().clone(),
-                        context_vecs.detach().clone(),
-                        confs.detach().clone(),
-                        crnn_p.detach().clone() if crnn_p is not None else None,
-                        boundaries.detach().clone(),
-                        use_reentrant=False,
+                if not torch.isfinite(loss):
+                    tqdm.write(
+                        f"[{now()}] Ostrzeżenie ({phase_name}): niefinityczna strata (NaN/Inf) "
+                        f"w kroku {i + 1} — pomijam batch i czyszczę akumulator gradientów."
                     )
-
-                    probs = outputs["norms"]
-                    z_logits = outputs["z_logits"]
-
-                    if phase_name == "MAIN":
-                        char_loss = criterion_char(
-                            probs, labels, source_quality_weight=confs
-                        )
-                    else:
-                        recs = outputs["reconstruction"]
-                        g_stats = outputs["g_stats"]
-                        char_loss = criterion_char(
-                            inputs,
-                            labels,
-                            probs.clone(),
-                            recs.clone(),
-                            g_stats.clone(),
-                            boundaries.clone(),
-                            certainty_preds=outputs.get("certainty"),
-                            source_quality_weight=confs,
-                        )
-
-                    zone_loss = criterion_zone(z_logits.clone(), zones.long())
-                    total_loss = char_loss + 0.1 * zone_loss
-                    loss = total_loss / ACCUMULATION_STEPS
-
+                    optimizer.zero_grad(set_to_none=True)
+                    pending_accum_steps = 0
+                    continue
                 scaler.scale(loss).backward()
+                pending_accum_steps += 1
 
-                if (i + 1) % ACCUMULATION_STEPS == 0:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                if pending_accum_steps >= ACCUMULATION_STEPS:
+                    _optimizer_step()
+                    pending_accum_steps = 0
+                step_loss = total_loss.item()
+                running_loss += step_loss
+                actual_steps += 1
+                loop.set_postfix(loss=f"{step_loss:.4f}", lr=f"{optimizer.param_groups[0]['lr']:.2e}")
 
-                    scaler.step(optimizer)
-                    scaler.update()
-                    scheduler.step()
-                    optimizer.zero_grad()
+            if pending_accum_steps > 0:
+                _optimizer_step()
+                pending_accum_steps = 0
 
-                running_loss += loss.item() * ACCUMULATION_STEPS
-                loop.set_postfix(
-                    loss=f"{(loss.item() * ACCUMULATION_STEPS):.4f}",
-                    lr=f"{optimizer.param_groups[0]['lr']:.2e}",
-                )
+            train_loss = running_loss / actual_steps if actual_steps > 0 else float("inf")
 
-            train_loss = running_loss / steps_per_epoch
-
-            save_debug_snapshots(model, val_loader, device, encoder, epoch, prefix="epoch")
-            if train_and_save.loader_pure_val:
-                save_debug_snapshots(model, train_and_save.loader_pure_val, device, encoder, epoch, prefix="pure_epoch")
-
-            if HAS_MLFLOW:
-                snapshot_path = os.path.join(DEBUG_DIR, f"epoch_{epoch}_snapshot.png")
-                if os.path.exists(snapshot_path):
-                    mlflow.log_artifact(
-                        snapshot_path, artifact_path=f"snapshots/{phase_name}"
-                    )
-
-            def get_cer_score(loader, debug_name=None):
-                if loader is None:
-                    return 1.0, [], []
-
-                total_errors = 0.0
-                total_samples = 0
-                all_preds, all_targets = [], []
-
-                with torch.no_grad():
-                    for j, b_v in enumerate(loader):
-                        if j >= VAL_STEPS_LIMIT:
-                            break
-                        b_v_c = [b.to(device) if torch.is_tensor(b) else b for b in b_v]
-                        v_in, v_lbl, _, v_bnd, *rest = b_v_c
-
-                        v_out = model(
-                            v_in,
-                            word_context=None,
-                            confidence=None,
-                            crnn_probs=None,
-                            boundaries=v_bnd,
-                            num_iterations=num_iterations,
-                        )
-
-                        v_probs = torch.nn.functional.softmax(v_out["norms"], dim=1)
-                        top_probs, preds = torch.max(v_probs, 1)
-
-                        for p_idx, p_val, t_idx in zip(preds, top_probs, v_lbl):
-                            char_pred = encoder.decode(p_idx.item())
-                            char_target = encoder.decode(t_idx.item())
-                            chance = p_val.item() * 100.0
-
-                            all_preds.append(f"'{char_pred}' ({chance:.1f}%)")
-                            all_targets.append(char_target)
-
-                        batch_cer = calculate_cer(preds, v_lbl, encoder)
-                        total_errors += batch_cer * v_lbl.size(0)
-                        total_samples += v_lbl.size(0)
-
-                final_cer = total_errors / total_samples if total_samples > 0 else 1.0
-                return final_cer, all_preds, all_targets
-
-            model.eval()
             metrics = {}
-
-            if train_and_save.loader_pure_val:
-                metrics["Pure"], _, _ = get_cer_score(
-                    train_and_save.loader_pure_val, debug_name="PURE"
-                )
-
-            if val_loader:
-                metrics["eMNIST"], _, _ = get_cer_score(val_loader, debug_name="EMNIST")
-
-            if phase_name == "HARD_MINING":
-                if train_and_save.loader_hard_val is None:
-                    if os.path.exists(CRNN_CUSTOM_SAMPLES):
-                        clean_eval_transform = v2.Compose([
-                            v2.ToImage(),
-                            v2.Resize(IMAGE_SIZE, antialias=True),
-                            v2.ToDtype(torch.float32, scale=True),
-                            v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD),
-                        ])
-                        ds_h = HardCharsDataset(
-                            CRNN_CUSTOM_SAMPLES,
-                            encoder=encoder,
-                            case_type="hard_case",
-                            transform=clean_eval_transform,
-                        )
-                        if len(ds_h) > 0:
-                            train_and_save.loader_hard_val = DataLoader(
-                                ds_h, batch_size=BATCH_SIZE, num_workers=0
-                            )
-                        else:
-                            print(
-                                f" Katalog {CRNN_CUSTOM_SAMPLES} istnieje, ale nie znaleziono"
-                                " w nim obrazów."
-                            )
-                    else:
-                        print(
-                            f" Brak docelowego katalogu: {CRNN_CUSTOM_SAMPLES}. Pomięto"
-                            " ładowanie zbioru."
-                        )
-
-                if train_and_save.loader_hard_val:
-                    metrics["Hard"], _, _ = get_cer_score(train_and_save.loader_hard_val)
+            pure_val_loader = TrainingPipeline.train_and_save.loader_pure_val
+            hard_val_loader = TrainingPipeline.train_and_save.loader_hard_val
+            if pure_val_loader is not None and len(pure_val_loader) > 0:
+                metrics["Pure"] = _eval_pure_vision(
+                    model, pure_val_loader, device, encoder,
+                    num_iterations=num_iterations, max_steps=VAL_STEPS_LIMIT,
+                )[0]
+            if has_val_loader:
+                metrics["EMNIST"] = _eval_pure_vision(
+                    model, val_loader, device, encoder,
+                    num_iterations=num_iterations, class_mask=emnist_class_mask, max_steps=VAL_STEPS_LIMIT,
+                )[0]
+            if phase_name == "HARD_MINING" and hard_val_loader is not None and len(hard_val_loader) > 0:
+                metrics["Hard"] = _eval_pure_vision(
+                    model, hard_val_loader, device, encoder,
+                    num_iterations=num_iterations, max_steps=VAL_STEPS_LIMIT,
+                )[0]
 
             pure_val = metrics.get("Pure")
             hard_val = metrics.get("Hard")
-            emnist_val = metrics.get("eMNIST", 1.0)
+            emnist_val = metrics.get("EMNIST", 1.0)
 
-            # Wcześniejsze odblokowanie Dropoutu, jeśli podstawowy routing na eMNIST już się ustabilizował
             if not dropout_unlocked and emnist_val <= 0.15:
                 dropout_unlocked = True
                 tqdm.write(
-                    f"[{now()}] Osiągnięto próg stabilności (eMNIST CER: {emnist_val * 100:.2f}% <= 15%). "
+                    f"[{now()}] Osiągnięto próg stabilności (EMNIST CER: {emnist_val * 100:.2f}% <= 15%). "
                     "Aktywacja Dropout od kolejnej epoki."
                 )
 
-            # Logowanie wyników epoki
-            log_msg = f"[{now()}] WYNIKI EPOKI -> "
-            if metrics.get("eMNIST") is not None:
-                log_msg += f"eMNIST: {emnist_val*100:.2f}%"
-            if pure_val is not None:
-                log_msg += f" | PURE: {pure_val*100:.2f}%"
-            if hard_val is not None:
-                log_msg += f" | HARD: {hard_val*100:.2f}%"
-            tqdm.write(log_msg)
+            parts = [
+                f"{lbl}: {metrics[k] * 100:.2f}%"
+                for k, lbl in (("EMNIST", "EMNIST"), ("Pure", "PURE"), ("Hard", "HARD"))
+                if metrics.get(k) is not None
+            ]
+            tqdm.write(f"[{now()}] WYNIKI EPOKI -> " + " | ".join(parts))
 
-            # Wybieramy metrykę walidacyjną do monitorowania postępu w zależności od fazy treningu
-            if phase_name == "HARD_MINING" and hard_val is not None:
-                val_cer = float(hard_val)
-            elif pure_val is not None:
-                val_cer = float(pure_val)
+            cer_weights = {
+                "MAIN": {("EMNIST", "Pure"): (0.70, 0.30)},
+                "FINE_TUNE": {("EMNIST", "Pure"): (0.55, 0.45)},
+                "HARD_MINING": {
+                    ("EMNIST", "Pure", "Hard"): (0.10, 0.35, 0.55),
+                    ("Pure", "Hard"): (0.40, 0.60),
+                    ("EMNIST", "Hard"): (0.15, 0.85),
+                    ("EMNIST", "Pure"): (0.15, 0.85),
+                },
+            }
+            active = tuple(
+                k for k in ("EMNIST", "Pure", "Hard")
+                if metrics.get(k) is not None and (phase_name == "HARD_MINING" or k != "Hard")
+            )
+            if len(active) >= 2:
+                weights = cer_weights.get(phase_name, cer_weights["MAIN"])[active]
+                val_cer = sum(w * float(metrics[k]) for k, w in zip(active, weights))
             else:
-                val_cer = float(emnist_val)
+                val_cer = float(metrics[active[0]]) if active else float(emnist_val)
 
-            epoch_bar.set_postfix(
-                loss=f"{train_loss:.4f}",
-                cer=f"{val_cer * 100:.2f}%",
+            # Aktualizacja paska postępu epoki i logowanie metryk do MLflow, jeśli jest dostępny
+            epoch_bar.set_postfix(loss=f"{train_loss:.4f}", cer=f"{val_cer * 100:.2f}%")
+            if HAS_MLFLOW and mlflow is not None:
+                # Logujemy metryki do MLflow z odpowiednim przesunięciem kroków dla każdej fazy, aby uniknąć konfliktów w numeracji epok
+                phase_step_offset = {
+                    "MAIN": 0,
+                    "FINE_TUNE": int(MAIN_EPOCHS),
+                    "HARD_MINING": int(MAIN_EPOCHS) + max(int(FINE_TUNE_EPOCHS), 12),
+                }.get(phase_name, 0)
+                mlflow_step = phase_step_offset + int(epoch)
+
+                # Logujemy metryki CER, loss i LR do MLflow, jeśli są dostępne
+                mlflow_metrics = {}
+                for metric_name, metric_val in (
+                    ("train_loss", train_loss),
+                    ("val_cer", val_cer),
+                    ("emnist_cer", emnist_val),
+                    ("pure_cer", pure_val),
+                    ("hard_cer", hard_val),
+                    ("learning_rate", optimizer.param_groups[0]["lr"]),
+                ):
+                    # Obsługa przypadków, gdy metryka jest None lub typu bool, aby uniknąć błędów przy logowaniu do MLflow
+                    if metric_val is None or isinstance(metric_val, bool):
+                        continue
+                    try:
+                        metric_f = float(metric_val)
+                    except (ValueError, TypeError):
+                        continue
+
+                    # Nieskończone lub NaN wartości są pomijane, aby uniknąć błędów przy logowaniu do MLflow
+                    if np.isfinite(metric_f):
+                        mlflow_metrics[metric_name] = metric_f
+
+                # Po wszystkim, próbujemy zalogować metryki do MLflow i obsługujemy potencjalne wyjątki, w tym MemoryError i inne błędy logowania
+                if mlflow_metrics:
+                    try:
+                        mlflow.log_metrics(mlflow_metrics, step=mlflow_step)
+                    except MemoryError:
+                        raise
+                    except Exception as e:
+                        tqdm.write(
+                            f"[{now()}] Ostrzeżenie MLflow ({phase_name}, step={mlflow_step}) "
+                            f"({type(e).__name__}): {e}"
+                        )
+
+            # Sprawdzamy, czy obecna strata treningowa i CER walidacji są lepsze od dotychczasowych rekordów i zapisujemy checkpoint, jeśli tak
+            current_train_loss = float(train_loss)
+            is_best = (val_cer < best_val_cer) or (
+                abs(val_cer - best_val_cer) < 1e-6 and current_train_loss < best_loss
             )
-
-            # Logowanie metryk do MLflow, jeśli jest dostępne
-            if HAS_MLFLOW:
-                mlflow.log_metrics(
-                    {
-                        "train_loss": train_loss,
-                        "val_cer": val_cer,
-                        "emnist_cer": float(emnist_val),
-                        "pure_cer": float(pure_val) if pure_val is not None else 1.0,
-                        "hard_cer": float(hard_val) if hard_val is not None else 1.0,
-                        "learning_rate": optimizer.param_groups[0]["lr"],
-                    },
-                    step=epoch,
-                )
-
-            is_best = False
-            current_train_loss = (
-                float(train_loss) if train_loss is not None else float("inf")
-            )
-
-            if val_cer < best_val_cer:
-                is_best = True
-            elif abs(val_cer - best_val_cer) < 1e-6 and current_train_loss < best_loss:
-                is_best = True
-
             if is_best:
                 best_loss = current_train_loss
                 best_val_cer = val_cer
-
                 ckpt_payload = {
                     "model_state": model.state_dict(),
                     "optimizer_state": optimizer.state_dict(),
+                    "scheduler_state": scheduler.state_dict(),
                     "best_loss": best_loss,
                     "best_val_cer": best_val_cer,
+                    "emnist_val_cer": float(emnist_val) if emnist_val is not None else None,
+                    "pure_val_cer": float(pure_val) if pure_val is not None else None,
+                    "hard_val_cer": float(hard_val) if hard_val is not None else None,
                     "phase": phase_name,
                     "epoch": epoch,
                 }
-                """ Zapisujemy checkpoint w formacie .pth oraz dodatkowo z dopiskiem _best.pth, żeby łatwo było znaleźć
-                    najlepszy model w danej fazie, ale zapisywać informacje o ostatnim stanie w save_path """
-                torch.save(ckpt_payload, save_path)
-                torch.save(
-                    ckpt_payload,
-                    save_path.replace(".pth", f"_{phase_name.lower()}_best.pth"),
-                )
-                tqdm.write(
-                    f"[{now()}] Nowy rekord ({phase_name})! Loss: {best_loss:.4f} |"
-                    f" CER: {best_val_cer * 100:.2f}%"
-                )
+                torch.save(ckpt_payload, curr_best_path)
+                if phase_name == "MAIN":
+                    torch.save(ckpt_payload, save_path)
+                tqdm.write(f"[{now()}] Nowy rekord ({phase_name})! Loss: {best_loss:.4f} | CER: {best_val_cer * 100:.2f}%")
+                sys.stdout.flush()
                 patience_counter = 0
             else:
+                # Jeśli nie ma poprawy, zwiększamy licznik cierpliwości i logujemy brak progresu
                 patience_counter += 1
-                tqdm.write(
-                    f"[{phase_name.upper()}] Brak poprawy Loss/CER"
-                    f" ({patience_counter}/{max_patience})."
-                )
+                tqdm.write(f"[{phase_name}] Brak poprawy Loss/CER ({patience_counter}/{max_patience}).")
+                sys.stdout.flush()
 
             if patience_counter >= max_patience:
-                tqdm.write(
-                    f"[{now()}] Brak progresu przez {max_patience} epok. Przejście do"
-                    " następnej fazy."
-                )
+                # Jeśli brak poprawy utrzymuje się przez max_patience epok, przerywamy fazę treningu
+                tqdm.write(f"[{now()}] Brak progresu przez {max_patience} epok. Przejście do następnej fazy.")
                 break
 
+            # Monitorujemy degradację CER i przerywamy fazę, jeśli nastąpi znaczny wzrost CER w stosunku do najlepszego rekordu
+            cer_degradation = val_cer - best_val_cer
+            if best_val_cer < 0.85 and cer_degradation >= 0.25 and (val_cer >= best_val_cer * 1.6 or val_cer >= 0.90):
+                tqdm.write(
+                    f"[{now()}] Wykryto zapaść treningu (CER wzrósł o {cer_degradation * 100:.2f} p.p. "
+                    f"do {val_cer * 100:.2f}% przy rekordzie {best_val_cer * 100:.2f}%). Przerywam fazę {phase_name}."
+                )
+                sys.stdout.flush()
+                break
             tqdm.write(f"[{now()}] Loss: {train_loss:.4f} | CER: {val_cer * 100:.2f}%")
-
             torch.save(
-                {
-                    "model_state": model.state_dict(),
-                    "epoch": epoch,
-                    "phase": phase_name,
-                },
+                {"model_state": model.state_dict(), "epoch": epoch, "phase": phase_name},
                 save_path.replace(".pth", "_latest.pth"),
             )
 
         # Przywracamy bazowe wartości Dropout po wyjściu z pętli epok (niezbędne dla MC Dropout w predict_char)
         model.set_dropout_state(True)
+        TrainingPipeline._compare_and_select_checkpoint(model, save_path, phase_name)
+
+    @staticmethod
+    def run_phase(phase_id, model, device, encoder, current_zone_map, test_loader, num_classes, flag_path):
+        phase_cfg = {
+            1: ("MAIN", MAIN_EPOCHS, INITIAL_LR, MAIN_WORKERS, 64000),
+            2: ("FINE_TUNE", max(int(FINE_TUNE_EPOCHS), 12), float(FINE_TUNE_LR), FINE_WORKERS, None),
+            3: ("HARD_MINING", HARD_MINING_EPOCHS, float(HARD_MINING_LR), HARD_WORKERS, None),
+        }
+        if phase_id not in phase_cfg:
+            return
+
+        phase_name, epochs, lr, workers, max_samples = phase_cfg[phase_id]
+        save_path = os.path.join(CHECKPOINT_DIR, MODEL_NAME)
+
+        # Tworzymy transformacje danych dla bieżącej fazy i zestawów walidacyjnych
+        tfms = build_stage_transforms()
+        e_tfm, r_tfm = (tfms["emnist_main"], tfms["real_main"]) if phase_id == 1 else (tfms["emnist_ft"], tfms["real_ft"])
+        p_tfm = tfms.get("pure_main" if phase_id == 1 else "pure_ft", r_tfm)
+        val_tfm = tfms["clean_eval"]
+
+        # Dodajemy wagi dla znaków diakrytycznych, aby zwiększyć ich wpływ na stratę
+        diac_w = torch.ones(num_classes, device=device, dtype=torch.float32)
+        for ch in "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ":
+            idx = encoder.char_to_idx.get(ch)
+            if idx is not None and 0 <= int(idx) < num_classes:
+                diac_w[int(idx)] = 1.5
+
+        # Sprawdzamy, czy istnieją wcześniejsze checkpointy dla bieżącej fazy lub poprzednich faz
+        curr_best_path = save_path.replace(".pth", f"_{phase_name.lower()}_best.pth")
+        best_cands = {
+            2: (save_path.replace(".pth", "_main_best.pth"),),
+            3: (save_path.replace(".pth", "_fine_tune_best.pth"), save_path.replace(".pth", "_main_best.pth")),
+        }
+        failed_paths = set()
+
+        def _safe_load_ckpt(path):
+            """ Tutaj tylko delegacja do TrainingPipeline._load_checkpoint z obsługą failed_paths. """
+            return TrainingPipeline._load_checkpoint(
+                path, map_location="cpu", failed_paths=failed_paths
+            )
+
+        # Wybieramy checkpoint do wznowienia dla bieżącej fazy lub poprzednich faz
+        ckpt, resumed, src_ckpt = {}, False, None
+        legacy_save_fallback = False
+        resume_cands = list(dict.fromkeys((curr_best_path, save_path)))
+        for cand in resume_cands:
+            # Dla każdego kandydata sprawdzamy, czy istnieje i czy zawiera poprawne wagi oraz zgodną fazę
+            peek = _safe_load_ckpt(cand)
+            if isinstance(peek, dict):
+                cand_phase = peek.get("phase")
+                raw_peek = peek.get("model_state") or peek.get("model_state_dict")
+                has_weights = isinstance(raw_peek, dict) and len(raw_peek) > 0
+
+                # Sprawdzamy, czy faza w checkpoincie odpowiada bieżącej fazie i czy zawiera wagi
+                if cand_phase is not None and str(cand_phase).upper() == phase_name and has_weights:
+                    ckpt, resumed, src_ckpt = peek, True, cand
+                    tqdm.write(f"[{now()}] Wybrano checkpoint do wznowienia ({phase_name}): {os.path.basename(cand)}")
+                    break
+
+                # Jeśli checkpoint nie zawiera wagi lub faza nie pasuje, sprawdzamy, czy jest to zapis legacy dla fazy MAIN
+                if cand == save_path and phase_id == 1 and cand_phase is None:
+                    legacy_save_fallback = True
+            del peek
+
+        # Jeśli nie znaleziono odpowiedniego checkpointu, próbujemy znaleźć jeden z poprzednich faz
+        if src_ckpt is None:
+            fallback_cands = best_cands.get(phase_id, ())
+            src_ckpt = next((p for p in fallback_cands if p not in failed_paths and os.path.isfile(p)), None)
+            if src_ckpt is None and save_path not in failed_paths and os.path.isfile(save_path):
+                if phase_id != 1 or legacy_save_fallback:
+                    src_ckpt = save_path
+
+        # Jeśli znaleziono checkpoint do wznowienia, ładujemy jego wagi i filtrujemy niezgodne klucze
+        if src_ckpt and os.path.isfile(src_ckpt):
+            loaded = ckpt if resumed else _safe_load_ckpt(src_ckpt)
+
+            # Najpierw sprawdzamy, czy checkpoint zawiera poprawny state_dict i filtrujemy niezgodne klucze
+            if loaded is not None:
+                raw = None
+                if isinstance(loaded, dict):
+                    raw = loaded.get("model_state")
+                    if not isinstance(raw, dict) or not raw:
+                        raw = loaded.get("model_state_dict")
+                    if not isinstance(raw, dict) or not raw:
+                        if loaded and all(isinstance(k, str) and torch.is_tensor(v) for k, v in loaded.items()):
+                            raw = loaded
+                if isinstance(raw, dict) and raw:
+                    sd = {
+                        clean_k: v
+                        for k, v in raw.items()
+                        if isinstance(k, str)
+                        and not (clean_k := k.removeprefix("_orig_mod.").removeprefix("module.")).startswith("fusion.prob_project.")
+                    }
+                    if sd:
+                        try:
+                            load_res = model.load_state_dict(sd, strict=False)
+                            if load_res.missing_keys or load_res.unexpected_keys:
+                                tqdm.write(
+                                    f"[{now()}] Wczytano {os.path.basename(src_ckpt)} "
+                                    f"(missing: {len(load_res.missing_keys)}, unexpected: {len(load_res.unexpected_keys)})."
+                                )
+                        except (RuntimeError, ValueError, TypeError, KeyError) as e:
+                            tqdm.write(
+                                f"[{now()}] Niezgodność wag w {os.path.basename(src_ckpt)} ({type(e).__name__}): {e}"
+                            )
+                            if resumed:
+                                ckpt, resumed = {}, False
+                    else:
+                        tqdm.write(f"[{now()}] Brak zgodnych tensorów wag po filtrowaniu w {os.path.basename(src_ckpt)}.")
+                        if resumed:
+                            ckpt, resumed = {}, False
+                else:
+                    tqdm.write(f"[{now()}] Brak poprawnego state_dict w {os.path.basename(src_ckpt)}.")
+                    if resumed:
+                        ckpt, resumed = {}, False
+            elif resumed:
+                ckpt, resumed = {}, False
+            loaded = None
+
+        def _crnn_ds(case, tfm):
+            """ Tworzy zestaw danych CRNN dla określonego przypadku (pure/hard_case) z transformacjami. """
+            cache = getattr(TrainingPipeline.run_phase, "_crnn_samples_cache", None)
+            if cache is None:
+                cache = TrainingPipeline.run_phase._crnn_samples_cache = {}
+            key = (os.path.normcase(os.path.abspath(CRNN_CUSTOM_SAMPLES)), case, tuple(encoder.char_list))
+            ds = HardCharsDataset(
+                CRNN_CUSTOM_SAMPLES, encoder, case, tfm,
+                zone_map=current_zone_map, prevalidated_samples=cache.get(key),
+            )
+            if key not in cache and os.path.isdir(CRNN_CUSTOM_SAMPLES):
+                cache[key] = list(ds.samples)
+            return ds
+
+        def _loader(shares, budget):
+            """ Tworzy DataLoader z ważonym próbkowaniem dla podanych zestawów danych i udziałów wagowych. """
+            active = [(ds, float(w)) for ds, w in shares if ds is not None and len(ds) > 0 and float(w) > 0.0]
+            if not active:
+                return None
+
+            # Normalizujemy wagi udziałów i obliczamy wagi zbalansowane klasowo dla samplerów
+            tot = max(sum(w for _, w in active), 1e-8)
+            norm = [(ds, w / tot) for ds, w in active]
+            weights = compute_class_balanced_weights(norm, num_classes=num_classes, power=0.5)
+            comb = ConcatDataset([ds for ds, _ in norm])
+
+            # Obliczamy rzeczywisty budżet próbkowania i ograniczamy go do pełnych batchy
+            raw_budget = int(budget) if budget is not None else len(comb)
+            if raw_budget <= 0:
+                return None
+
+            # Definiujemy liczbę kroków na epokę i ograniczamy liczbę próbek do pełnych batchy
+            steps = int(STEPS_PER_EPOCH or 0)
+            n = min(raw_budget, steps * BATCH_SIZE) if steps > 0 else raw_budget
+            if n >= BATCH_SIZE:
+                n = (n // BATCH_SIZE) * BATCH_SIZE
+
+            # Tworzymy sampler ważonego losowania i DataLoader z odpowiednimi parametrami
+            sampler = WeightedRandomSampler(weights, num_samples=max(1, n), replacement=True)
+            return DataLoader(
+                comb, batch_size=BATCH_SIZE, sampler=sampler, num_workers=workers,
+                pin_memory=torch.cuda.is_available(), drop_last=(n >= BATCH_SIZE),
+            )
+
+        # Najpierw sprawdzamy EMNIST
+        ds_e = None
+        if os.path.exists(DATA_ROOT_EMNIST):
+            if getattr(TrainingPipeline.run_phase, "_emnist_cache", None) is None:
+                raw_e = datasets.EMNIST(root=DATA_ROOT_EMNIST, split="byclass", train=True, transform=None)
+                TrainingPipeline.run_phase._emnist_cache = RAMCachedEMNIST(raw_e, encoder, current_zone_map, runtime_transform=e_tfm)
+            else:
+                TrainingPipeline.run_phase._emnist_cache.runtime_transform = e_tfm
+            ds_e = TrainingPipeline.run_phase._emnist_cache
+
+        ds_p_all = _crnn_ds("pure", r_tfm if phase_id == 3 else p_tfm)
+        ds_p_va = _crnn_ds("pure", val_tfm)
+        ds_p, ds_va, _, _ = split_pure_train_val(ds_p_all, ds_p_va, seed=3407, val_ratio=0.1, balance_train=False)
+        TrainingPipeline.train_and_save.loader_pure_val = (
+            DataLoader(ds_va, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+            if ds_va is not None and len(ds_va) > 0 else None
+        )
+        TrainingPipeline.train_and_save.loader_hard_val = None
+
+        extra_parts = [
+            d for d in (
+                PHSFDataset(PHSF_DATA_PATH, encoder, transform=r_tfm, zone_map=current_zone_map),
+                PunctuationFolderDataset(DATA_ROOT_PUNCTUATION, encoder, current_zone_map, r_tfm),
+            )
+            if d is not None and len(d) > 0
+        ]
+        extra_ds = extra_parts[0] if len(extra_parts) == 1 else (ConcatDataset(extra_parts) if extra_parts else None)
+        has_p = ds_p is not None and len(ds_p) > 0
+        has_s = extra_ds is not None and len(extra_ds) > 0
+
+        if phase_id == 1:
+            w_s = 0.20 if has_s else 0.0
+            w_p = (0.35 if has_s else 0.45) if has_p else 0.0
+            loader = _loader([(ds_e, max(0.30, 1.0 - w_p - w_s)), (ds_p, w_p), (extra_ds, w_s)], max_samples)
+            weights = diac_w
+        elif phase_id == 2:
+            w_s = 0.45 if has_s else 0.0
+            w_p = (0.40 if has_s else 0.75) if has_p else 0.0
+            if has_p and (w_p + w_s) > 0.90:
+                sc = 0.90 / (w_p + w_s)
+                w_p, w_s = w_p * sc, w_s * sc
+            budget = min(24000, max(9600, len(ds_p_all) * 8)) if has_p else 25000
+            w_e = max(0.10, 1.0 - w_p - w_s) if has_p else 1.0
+            loader = _loader([(ds_e, w_e), (ds_p, w_p), (extra_ds, w_s)], budget)
+            weights = diac_w
+        else:
+            ds_h_tr, ds_h_va = _crnn_ds("hard_case", tfms["hard_mining"]), _crnn_ds("hard_case", val_tfm)
+            h_tr_i, h_va_i = _hard_split_indices(len(ds_h_tr))
+            ds_h = torch.utils.data.Subset(ds_h_tr, h_tr_i) if h_va_i else (ds_h_tr if len(ds_h_tr) > 0 else None)
+            TrainingPipeline.train_and_save.loader_hard_val = (
+                DataLoader(torch.utils.data.Subset(ds_h_va, h_va_i), batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+                if h_va_i else None
+            )
+            ds_tricky = _crnn_ds("tricky", r_tfm)
+            has_h = ds_h is not None and len(ds_h) > 0
+            has_tricky = ds_tricky is not None and len(ds_tricky) > 0
+            hard_total = (len(ds_h) if has_h else 0) + (len(ds_tricky) if has_tricky else 0)
+            budget = min(16000, max(4800, hard_total * 8))
+            loader = (
+                _loader(
+                    [
+                        (ds_e, 0.10),
+                        (ds_h, 0.35 if has_h else 0.0),
+                        (ds_tricky, 0.15 if has_tricky else 0.0),
+                        (ds_p, 0.25 if has_p else 0.0),
+                        (extra_ds, 0.15 if has_s else 0.0),
+                    ],
+                    budget,
+                )
+                if (has_h or has_tricky)
+                else None
+            )
+            weights = torch.ones(num_classes, device=device, dtype=torch.float32)
+            hard_indices = h_tr_i if h_va_i else range(len(ds_h_tr))
+            for lbl_idx, _ in Counter(int(ds_h_tr.samples[i][2]) for i in hard_indices).most_common(20):
+                if 0 <= lbl_idx < num_classes:
+                    weights[lbl_idx] = 2.0
+            weights[diac_w > 1.0] = weights[diac_w > 1.0].clamp_min(1.6)
+
+        if loader is None:
+            tqdm.write(f"[{now()}] Pominięto {phase_name} (brak danych).")
+            return
+        TrainingPipeline.train_and_save(
+            model, loader, test_loader, num_classes, device, epochs,
+            save_path, current_zone_map, weights, 3, lr, phase_name, ckpt,
+        )
+        flag_dir = os.path.dirname(flag_path)
+        if flag_dir:
+            os.makedirs(flag_dir, exist_ok=True)
+        with open(flag_path, "w") as f:
+            f.write("done")
 
 
-def clear_memory(variable):
-    del variable
-    gc.collect() # Czyści RAM
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-
-class EMNISTWithContext(Dataset):
-    def __init__(self, raw_dataset, encoder, zone_map):
-        self.raw_dataset = raw_dataset
-        self.encoder = encoder
-        self.zone_map = zone_map # Dodano mapowanie stref do ładowania w locie
-
-        # Standardowy maping eMNIST
-        self.emnist_mapping = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-
-    def __len__(self):
-        return len(self.raw_dataset)
-
-    def __getitem__(self, index):
-        image, raw_label = self.raw_dataset[index]
-
-        # Mapujemy label eMNIST na znak, a potem znak na indeks
-        actual_char = self.emnist_mapping[raw_label]
-        target_label = self.encoder.char_to_idx.get(actual_char, 0)
-
-        # Dynamicznie pobieramy strefę geometryczną
-        zone = torch.tensor(self.zone_map.get(target_label, 1), dtype=torch.long)
-
-        # Stałe metadane dla eMNIST (brak kontekstu słownego)
-        context_vec = torch.zeros(1024, dtype=torch.float32)
-        boundaries = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
-
-        # Jakość centrowania (używana przy decyzji o TTA)
-        source_quality_weight = torch.tensor(1.0, dtype=torch.float32)
-
-        return image, torch.tensor(target_label, dtype=torch.long), zone, boundaries, context_vec, source_quality_weight
-
-
-def generate_confusion_matrix(
-    model, loader, device, encoder, save_path, top_n=20
-):
-  """ Generuje macierz pomyłek dla TOP_N najczęściej mylonych par znaków i zapisuje pod wskazaną ścieżką. """
-  output_dir = os.path.dirname(save_path)
-  if output_dir and not os.path.exists(output_dir):
-    os.makedirs(output_dir, exist_ok=True)
-
-  model.eval()
-  all_preds, all_labels = [], []
-
-  tqdm.write(f"[{now()}] Rozpoczynam zbieranie danych do macierzy pomyłek.")
-
-  with torch.no_grad():
-    for batch in tqdm(loader, desc="Ewaluacja Macierzy", leave=False):
-      images, labels = batch[0], batch[1]
-      images = images.to(device)
-
-      outputs = model(images)
-      if isinstance(outputs, dict):
-        probs = outputs["probs"]
-      elif isinstance(outputs, (list, tuple)):
-        probs = outputs[0]
-      else:
-        probs = outputs
-
-      preds = torch.max(probs, 1)[1]
-
-      all_preds.extend(preds.cpu().numpy())
-      all_labels.extend(labels.cpu().numpy())
-
-  full_cm = confusion_matrix(all_labels, all_preds)
-
-  cm_errors = full_cm.copy()
-  np.fill_diagonal(cm_errors, 0)
-
-  pairs = []
-  for i in range(cm_errors.shape[0]):
-    for j in range(cm_errors.shape[1]):
-      if cm_errors[i, j] > 0:
-        pairs.append(((i, j), cm_errors[i, j]))
-
-  pairs.sort(key=lambda x: x[1], reverse=True)
-  top_pairs = pairs[:top_n]
-
-  if not top_pairs:
-    tqdm.write(f"[{now()}] Brak błędów do wyświetlenia w macierzy!")
-    return
-
-  unique_indices = sorted(
-      list(set([p[0][0] for p in top_pairs] + [p[0][1] for p in top_pairs]))
-  )
-  subset_labels = [encoder.decode(idx) for idx in unique_indices]
-  idx_map = {orig: new for new, orig in enumerate(unique_indices)}
-
-  subset_cm = np.zeros((len(unique_indices), len(unique_indices)), dtype=int)
-  for r_orig in unique_indices:
-    for c_orig in unique_indices:
-      subset_cm[idx_map[r_orig], idx_map[c_orig]] = full_cm[r_orig, c_orig]
-
-  plt.figure(figsize=(12, 10))
-  sns.heatmap(
-      subset_cm,
-      annot=True,
-      fmt="d",
-      cmap="Reds",
-      xticklabels=subset_labels,
-      yticklabels=subset_labels,
-  )
-  plt.ylabel("Prawdziwa Etykieta (True)")
-  plt.xlabel("Przewidziana Etykieta (Pred)")
-  plt.title(f"Macierz pomyłek - TOP {top_n} najczęstszych błędów")
-
-  plt.savefig(save_path, bbox_inches="tight", dpi=300)
-  plt.close()
-
-  tqdm.write(f"[{now()}] Macierz pomyłek zapisana: {save_path}")
+# Zgodność z dotychczasowymi importami i wywołaniami
+build_differential_param_groups = TrainingPipeline.build_differential_param_groups
+_load_checkpoint = TrainingPipeline._load_checkpoint
+train_and_save = TrainingPipeline.train_and_save
+run_phase = TrainingPipeline.run_phase
 
 
 def seed_everything(seed: int = 3407):
-    """ Ustawia ziarna losowości dla wszystkich bibliotek, gwarantując determinizm eksperymentu. """
+    """ Ustawia ziarna losowości; benchmark cuDNN może ograniczać pełną powtarzalność. """
     random.seed(seed)
     np.random.seed(seed)
     os.environ["PYTHONHASHSEED"] = str(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-
-    # Poniższe dwie linie sprawiają, że CuDNN używa tylko deterministycznych algorytmów.
+    # Preferujemy wydajność cuDNN zamiast pełnej deterministyczności operacji GPU.
     torch.backends.cudnn.deterministic = False
     torch.backends.cudnn.benchmark = True
-    print(f"[{now()}] Ziarno losowości ustawione na: {seed}")
-
-
-def clear_system_memory():
-    """ Czyści RAM i pamięć VRAM GPU. """
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    tqdm.write(f"[{now()}] Pamięć systemowa została wyczyszczona.")
-
-
-class RAMCachedEMNIST(Dataset):
-    """ Przenoszenie całego zbioru eMNIST do RAM, dla szybkości treningu. """
-    def __init__(self, base_dataset, zone_map, desc="Ładowanie eMNIST do RAM"):
-        self.images = []
-        self.labels = []
-        self.zones = []
-        self.contexts = []
-
-        temp_loader = DataLoader(
-            base_dataset,
-            batch_size=512,
-            shuffle=False,
-            num_workers=0,
-            pin_memory=False
-        )
-
-        for batch in tqdm(temp_loader, desc=desc, disable=False, dynamic_ncols=True, ascii=True, mininterval=0.5, leave=False):
-            # Ignorujemy domyślne strefy z batcha
-            imgs, lbls, _, _, ctxs, _ = batch
-
-            # Rzutowanie na float16, kluczowe dla oszczędności RAM-u
-            self.images.append(imgs.half())
-            self.labels.append(lbls)
-            
-            # Wektory kontekstowe (1024 wymiary) też zajmują dużo miejsca
-            self.contexts.append(ctxs.half())
-
-            # Wyliczamy prawidłowe strefy na podstawie prawdziwego znaku
-            z = torch.tensor([zone_map.get(int(l), 1) for l in lbls], dtype=torch.long)
-            self.zones.append(z)
-
-        # Agregacja do dużych tensorów — zapewnia stały czas dostępu
-        self.images = torch.cat(self.images, dim=0)
-        self.labels = torch.cat(self.labels, dim=0)
-        self.zones = torch.cat(self.zones, dim=0)
-        self.contexts = torch.cat(self.contexts, dim=0)
-
-        # Obliczenie realnego zużycia pamięci przez główne tensory
-        total_mem = (self.images.element_size() * self.images.nelement() + self.contexts.element_size() * self.contexts.nelement()) / 1e9
-        tqdm.write(f"[{now()}] Zużycie RAM dla obrazów i kontekstów: {total_mem:.2f} GB")
-
-    def __len__(self):
-        return len(self.images)
-
-    def __getitem__(self, idx):
-        # Konwersja z powrotem do float32 tylko dla aktualnie pobieranego elementu
-        return (
-            self.images[idx].float(),
-            self.labels[idx],
-            self.zones[idx],
-            torch.zeros(7, dtype=torch.float32),
-            self.contexts[idx].float(),
-            torch.tensor(0.0, dtype=torch.float32)
-        )
-
-
-class CustomDatasetWithContext(torch.utils.data.Dataset):
-    """ Wrapper dopasowujący ImageFolder do formatu (img, label, zone, geom, context, conf). """
-    def __init__(self, image_folder_dataset):
-        self.ds = image_folder_dataset
-
-    def __len__(self):
-        return len(self.ds)
-
-    def __getitem__(self, idx):
-        img, label = self.ds[idx]
-        zone = torch.tensor(1, dtype=torch.long)
-        geom = torch.zeros(7, dtype=torch.float32)
-        context = torch.zeros(1024)
-
-        label_tensor = torch.tensor(label, dtype=torch.long)
-
-        return img, label_tensor, zone, geom, context, torch.tensor(1.0, dtype=torch.float32)
-
-
-def build_train_loader(dataset, subset="emnist", batch_size=32):
-    """ Loader eMNIST. """
-    return DataLoader(
-        dataset=dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=MAIN_WORKERS,
-        pin_memory=True if torch.cuda.is_available() else False,
-        persistent_workers=True,
-        prefetch_factor=2
-    )
-
-
-def build_fine_tune_loader(data_path, encoder, transform, batch_size, num_workers=0):
-    """ Buduje DataLoader dla fazy Fine-tune z użyciem wycinków PURE. """
-    if not os.path.exists(data_path) or len(os.listdir(data_path)) == 0:
-        print(f"[{now()}] Folder {data_path} jest pusty lub nie istnieje. Pomijam ten etap.")
-        return None
-
-    custom_dataset = HardCharsDataset(data_path, encoder=encoder, transform=transform)
-
-    # Wymuszenie przynajmniej 2 workerów przy czytaniu ogromnej liczby małych plików
-    workers = max(2, num_workers)
-
-    return DataLoader(
-        dataset=custom_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=workers,
-        pin_memory=True if torch.cuda.is_available() else False,
-        persistent_workers=True,
-        prefetch_factor=2
-    )
-
-
-def build_hard_mining_loader(ds_emnist, ds_hard, ds_pure, ds_phsf, batch_size):
-    """ Loader dla fazy HARD_MINING. Normalizuje wagi względem liczebności zbiorów,
-        aby błędy CRNN i realne wycinki dominowały nad kotwicą eMNIST. """
-    candidates = [
-        (ds_hard, 0.45),
-        (ds_pure, 0.25),
-        (ds_phsf, 0.20),
-        (ds_emnist, 0.10),
-    ]
-
-    datasets_to_combine = []
-    weights = []
-
-    active = [(ds, share) for ds, share in candidates if ds is not None and len(ds) > 0]
-    if not active:
-        print(f"[{now()}] Brak danych do budowy Hard Mining Loader!")
-        return None
-
-    total_share = sum(share for _, share in active)
-    for ds, share in active:
-        norm_share = share / total_share
-        datasets_to_combine.append(ds)
-        weights.extend([norm_share / len(ds)] * len(ds))
-
-    combined_ds = ConcatDataset(datasets_to_combine)
-    num_samples = min(len(combined_ds), STEPS_PER_EPOCH * batch_size)
-
-    sampler = WeightedRandomSampler(
-        weights=weights,
-        num_samples=num_samples,
-        replacement=True
-    )
-
-    return DataLoader(
-        combined_ds,
-        batch_size=batch_size,
-        sampler=sampler,
-        num_workers=0,
-        pin_memory=True
-    )
-
-
-class UniversalContextWrapper(Dataset):
-    """ Adapter ujednolicający strukturę danych do formatu 8-elementowego.
-        Gwarantuje zgodność z ConcatDataset i modelem CapsNet w trybie bilingwalnym. 
-        Zawiera aktywny mechanizm wymuszający zgodność wymiarów (Sledgehammer). """
-    def __init__(self, dataset, context_size=1024, num_classes=None):
-        self.dataset = dataset
-        self.context_size = context_size
-        
-        # Pobieramy prawidłowy wymiar
-        if num_classes is not None:
-            self.num_classes = num_classes
-        elif hasattr(dataset, 'encoder') and hasattr(dataset.encoder, 'get_num_classes'):
-            self.num_classes = dataset.encoder.get_num_classes()
-        elif hasattr(dataset, 'dataset') and hasattr(dataset.dataset, 'encoder') and hasattr(dataset.dataset.encoder, 'get_num_classes'):
-            self.num_classes = dataset.dataset.encoder.get_num_classes()
-        else:
-            self.num_classes = 94  # Fallback zgodny z architekturą CRNN
-
-    def __len__(self):
-        return len(self.dataset)
-
-    def __getitem__(self, idx):
-        # Konwersja krotki na listę, by móc w locie nadpisywać jej elementy
-        data = list(self.dataset[idx])
-
-        # Uzupełnianie brakujących elementów (starsze formaty)
-        if len(data) == 6:
-            img, lbl, zone, bnd, ctx, conf = data
-            data = [
-                img,
-                lbl,
-                zone,
-                bnd,
-                ctx,
-                conf,
-                torch.zeros(self.num_classes, dtype=torch.float32),
-                torch.tensor(1, dtype=torch.long),
-            ]
-        elif len(data) == 7:
-            img, lbl, zone, bnd, ctx, conf, probs = data
-            data = [
-                img,
-                lbl,
-                zone,
-                bnd,
-                ctx,
-                conf,
-                probs,
-                torch.tensor(1, dtype=torch.long),
-            ]
-
-        # Wymuszamy stałą zgodność kształtów i typu tensora dla DataLoadera
-        if len(data) == 8:
-            ctx = torch.as_tensor(data[4], dtype=torch.float32).reshape(-1)
-            if ctx.shape[0] != self.context_size:
-                padded_ctx = torch.zeros(self.context_size, dtype=torch.float32)
-                min_ctx = min(ctx.shape[0], self.context_size)
-                padded_ctx[:min_ctx] = ctx[:min_ctx]
-                data[4] = padded_ctx
-            else:
-                data[4] = ctx
-
-            probs = torch.as_tensor(data[6], dtype=torch.float32).reshape(-1)
-            if probs.shape[0] != self.num_classes:
-                padded_probs = torch.zeros(self.num_classes, dtype=torch.float32)
-                min_len = min(probs.shape[0], self.num_classes)
-                padded_probs[:min_len] = probs[:min_len]
-                data[6] = padded_probs
-            else:
-                data[6] = probs
-
-        # Zwracamy z powrotem jako krotkę
-        return tuple(data)
-
-
-class CVLDatasetHDF5(Dataset):
-    def __init__(self, h5_path, split='words', transform=None):
-        self.h5_path = h5_path
-        self.split = split
-        self.transform = transform
-        # Sprawdzenie długości bez ładowania wszystkiego do RAM
-        with h5py.File(self.h5_path, 'r') as f:
-            self.length = len(f[f'{self.split}/images'])
-
-    def __len__(self):
-        return self.length
-
-    def __getitem__(self, idx):
-        with h5py.File(self.h5_path, 'r') as f:
-            img_encoded = f[f'{self.split}/images'][idx]
-            label = f[f'{self.split}/labels'][idx].decode('utf-8')
-            
-            # Dekodowanie obrazu
-            img = cv.imdecode(img_encoded, cv.IMREAD_GRAYSCALE)
-            
-            if self.transform:
-                img = self.transform(img)
-            else:
-                img = torch.tensor(img, dtype=torch.float32).unsqueeze(0) / 255.0
-                
-            return img, label
-          
-
-class AdversarialInkNoisingAgent(nn.Module):
-    """ Agent Zaszumiający i Niszczący Morfologię.
-        Wymazuje wewnętrzne fragmenty atramentu i wstrzykuje szum na jego krawędziach.
-        Wymusza na sieci kapsułowej poleganie na 'Dynamic Routing by Agreement'. """
-    def __init__(self, p=0.5, erase_scale=(0.02, 0.08), noise_std=0.2):
-        super().__init__()
-        self.p = p
-        self.erase_scale = erase_scale
-        self.noise_std = noise_std
-
-    def forward(self, img):
-        # Agent wkracza do akcji tylko z zadanym prawdopodobieństwem
-        if torch.rand(1).item() > self.p:
-            return img
-        
-        img_adv = img.clone()
-        c, h, w = img_adv.shape
-        
-        # Tworzy dziury w samym środku znaku
-        num_holes = torch.randint(1, 4, (1,)).item()
-        for _ in range(num_holes):
-            area = h * w
-            target_area = torch.empty(1).uniform_(self.erase_scale[0], self.erase_scale[1]).item() * area
-            aspect_ratio = torch.empty(1).uniform_(0.5, 2.0).item()
-            
-            hole_h = int((target_area * aspect_ratio) ** 0.5)
-            hole_w = int((target_area / aspect_ratio) ** 0.5)
-            
-            if hole_h < h and hole_w < w:
-                y = torch.randint(0, h - hole_h, (1,)).item()
-                x = torch.randint(0, w - hole_w, (1,)).item()
-                # Tło to 0.0 (jesteśmy przed FINAL_NORM)
-                img_adv[:, y:y+hole_h, x:x+hole_w] = 0.0
-
-        # Atakujemy tylko atrament, by CapsNet przestał polegać na gładkich krawędziach
-        ink_mask = img_adv > 0.1 
-        if ink_mask.any():
-            noise = torch.randn_like(img_adv) * self.noise_std
-
-            # Dodajemy szum tylko tam gdzie znak, symulując np. rozmazanie
-            img_adv = img_adv + (noise * ink_mask.float())
-            
-        # Pilnujemy, by wartości nie wyjechały poza zakres [0, 1] przed normalizacją
-        return torch.clamp(img_adv, 0.0, 1.0)
-
-
-class EdgeErasing(nn.Module):
-    """ Symuluje błędy detekcji (zbyt ciasny bounding box), ucinając wyłącznie jedną z krawędzi obrazu. """
-    def __init__(self, p=0.5, scale=(0.02, 0.15)):
-        super().__init__()
-        self.p = p
-        self.scale = scale
-
-    def forward(self, img):
-        if torch.rand(1).item() > self.p:
-            return img
-        
-        c, h, w = img.shape
-        area = h * w
-        target_area = torch.empty(1).uniform_(self.scale[0], self.scale[1]).item() * area
-        
-        # Wybierz krawędź do ucięcia: 0: góra, 1: dół, 2: lewo, 3: prawo
-        edge = torch.randint(0, 4, (1,)).item()
-        
-        img_erased = img.clone()
-        if edge == 0:
-            erase_h = max(1, int(target_area / w))
-            img_erased[:, :erase_h, :] = 0
-        elif edge == 1:
-            erase_h = max(1, int(target_area / w))
-            img_erased[:, h-erase_h:, :] = 0
-        elif edge == 2:
-            erase_w = max(1, int(target_area / h))
-            img_erased[:, :, :erase_w] = 0
-        else:
-            erase_w = max(1, int(target_area / h))
-            img_erased[:, :, w-erase_w:] = 0
-            
-        return img_erased
-
-
-def run_phase(phase_id, model, device, encoder, current_zone_map, test_loader, num_classes, flag_path):
-    final_save_path = os.path.join(CHECKPOINT_DIR, MODEL_NAME)
-    checkpoint = {}
-
-    # Konfiguracja transformacji
-    emnist_transform_aggressive = v2.Compose([
-        v2.ToImage(), # Konwersja surowych danych na tensor wizyjny
-        v2.ToDtype(torch.uint8, scale=True), # Zmiana typu na uint8 niezbędna do zaaplikowania symulacji JPEG
-        v2.Lambda(prepare_emnist_sample), # Korekta geometryczna obracająca domyślnie leżące znaki eMNIST do pionu
-        v2.Resize(IMAGE_SIZE, antialias=True), # Zmiana rozmiaru do 64x64 z wygładzaniem krawędzi
-        
-        # Budowanie odporności na rzeczywiste zniekształcenia dokumentów i pisma
-        v2.RandomApply([v2.JPEG(quality=(45, 80))], p=0.2), # Symulacja artefaktów kompresji stratnej typowych dla skanerów
-        v2.ToDtype(torch.float32, scale=True), # Przejście na operacje zmiennoprzecinkowe dla sieci neuronowej
-        v2.RandomAffine(degrees=10, translate=(0.05, 0.05), scale=(0.85, 1.1), shear=8, fill=0), # Wprowadzanie naturalnej zmienności geometrycznej (pochylenia, zmienne proporcje i nieregularne pismo)
-        v2.RandomPerspective(distortion_scale=0.15, p=0.2), # Symulacja zniekształceń wynikających z fizycznych zagięć lub pofalowania kartki papieru
-        v2.RandomApply([v2.ElasticTransform(alpha=6.0, sigma=3.0)], p=0.15), # Lokalne wyginanie atramentu naśladujące drżenie ręki lub nierówności podłoża
-        v2.RandomApply([v2.GaussianBlur(kernel_size=3, sigma=(0.1, 1.0))], p=0.2), # Rozmycie symulujące nieostrość soczewki aparatu lub wibracje skanera
-        v2.GaussianNoise(mean=0.0, sigma=0.01), # Imitacja ziarnistości struktury rzeczywistego papieru oraz szumu cyfrowego matrycy
-        EdgeErasing(p=0.15, scale=(0.02, 0.10)), # Uodparnianie modelu na ucięte krawędzie znaków wynikające z niedokładnych bounding boxów z wcześniejszych etapów
-        v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD) # Globalna standaryzacja statystyczna wejścia
-    ])
-
-    pure_transform_standard = v2.Compose([
-        v2.ToImage(), # Konwersja wycinka domeny realnej na tensor gotowy do obróbki
-        v2.Resize(IMAGE_SIZE, interpolation=v2.InterpolationMode.BILINEAR, antialias=True), # Bezpieczne skalowanie z zachowaniem ciągłości oryginalnego atramentu
-        v2.ToDtype(torch.float32, scale=True), # Przejście na float32 dla płynnych i precyzyjnych operacji macierzowych
-        v2.RandomAffine(degrees=3, translate=(0.05, 0.05), scale=(0.95, 1.05), fill=0), # Bardzo subtelne przesunięcie (nie zmienia kształtu, weryfikuje jedynie niezmienniczość translacyjną)
-        v2.RandomApply([v2.GaussianBlur(kernel_size=3, sigma=(0.1, 0.5))], p=0.3), # Tylko lekkie rozmycie (imitacja delikatnej niedoskonałości sprzętu skanującego)
-        v2.RandomApply([v2.GaussianNoise(mean=0.0, sigma=0.01)], p=0.2), # Delikatny szum Gaussa (imitacja ziarnistości struktury prawdziwego papieru w tle)
-        EdgeErasing(p=0.15, scale=(0.02, 0.10)), # Bardzo delikatne ucinanie - zachowuje oryginalny wygląd, ale uodparnia na krawędzie segmentacyjne
-        v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD) # Wyrównanie jasności zgodnie z główną osią normalizacyjną, z którą trenowana jest sieć
-    ])
-
-    crnn_error_transform = v2.Compose([
-        v2.ToImage(), # Przygotowanie wycinka z błędem wyeksportowanym z pierwszego etapu
-        v2.Resize(IMAGE_SIZE, antialias=True), # Skalowanie w dół lub górę do stałego wejścia modelu
-        v2.ToDtype(torch.float32, scale=True), # Konwersja na liczby zmiennoprzecinkowe wspierana przez moduł Głowicy Pewności
-        v2.RandomAffine(degrees=4, translate=(0.12, 0.10), scale=(0.75, 1.08), shear=6, fill=0), # Zgniatanie geometryczne i przesunięcia w osi, aby uodpornić model na zbitki i błędy granic CTC (np. odróżnienie zgniecionego "d" od "cl")
-        v2.RandomApply([v2.ElasticTransform(alpha=14.0, sigma=3.0)], p=0.25), # Wyginanie atramentu zmuszające model do analizy nienaturalnych i zniekształconych fragmentów
-        EdgeErasing(p=0.35, scale=(0.03, 0.12)), # Kontrolowane ucinanie krawędzi - symuluje ciasne ramki CTC i wymusza na module Certainty Head spadek pewności przy ucięciach bez niszczenia tożsamości litery
-        AdversarialInkNoisingAgent(p=0.25, erase_scale=(0.01, 0.04), noise_std=0.15), # Dodajemy także szum i dziury w atramencie, stosując Agenta, by CapsNet nie polegał na gładkich krawędziach
-        v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD) # Finalna standaryzacja statystyczna przed wejściem do mechanizmów atencji CapsNetu
-    ])
-
-    if os.path.exists(final_save_path):
-        checkpoint = torch.load(final_save_path, map_location=device)
-        if 'model_state' in checkpoint:
-            state_dict = checkpoint['model_state']
-            
-            # Wymuszamy usunięcie wag warstwy fusion.prob_project, na wypadek zmiany liczby klas
-            if 'fusion.prob_project.weight' in state_dict:
-                del state_dict['fusion.prob_project.weight']
-            if 'fusion.prob_project.bias' in state_dict:
-                del state_dict['fusion.prob_project.bias']
-            
-            # Teraz load_state_dict zignoruje te warstwy
-            model.load_state_dict(state_dict, strict=False)
-            tqdm.write(f"[{now()}] Wagi załadowane.")
-
-    if phase_id == 1:
-        tqdm.write(f"[{now()}] Faza MAIN: Połączenie eMNIST + PURE + PHSF")
-
-        ds_e_raw = datasets.EMNIST(root=DATA_ROOT_EMNIST, split='byclass', train=True, transform=emnist_transform_aggressive)
-        ds_e = UniversalContextWrapper(EMNISTWithContext(ds_e_raw, encoder, current_zone_map))
-
-        # Walidacja na zbiorze PURE
-        pure_test_transform = v2.Compose([
-            v2.ToImage(),
-            v2.Resize(IMAGE_SIZE, antialias=True),
-            v2.ToDtype(torch.float32, scale=True),
-            v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD)
-        ])
-
-        # Ładujemy dane dwa razy - z i bez augmentacji
-        full_ds_p_train = HardCharsDataset(root_dir=CRNN_CUSTOM_SAMPLES, encoder=encoder, case_type="pure", transform=pure_transform_standard)
-        full_ds_p_val = HardCharsDataset(root_dir=CRNN_CUSTOM_SAMPLES, encoder=encoder, case_type="pure", transform=pure_test_transform)
-        
-        train_p_len = int(0.9 * len(full_ds_p_train))
-        val_p_len = len(full_ds_p_train) - train_p_len
-        
-        # Generujemy indeksy podziału
-        generator = torch.Generator().manual_seed(3407)
-        indices = list(range(len(full_ds_p_train)))
-        train_indices, val_indices = torch.utils.data.random_split(indices, [train_p_len, val_p_len], generator=generator)
-        
-        # Tworzymy podzbiory z właściwymi transformacjami
-        ds_p_train = torch.utils.data.Subset(full_ds_p_train, train_indices.indices)
-        ds_p_val = torch.utils.data.Subset(full_ds_p_val, val_indices.indices)
-        
-        ds_p_train_wrapped = UniversalContextWrapper(ds_p_train)
-        if len(ds_p_val) > 0:
-            train_and_save.loader_pure_val = DataLoader(UniversalContextWrapper(ds_p_val), batch_size=BATCH_SIZE, shuffle=False)
-
-        phsf_dataset = PHSFDataset(npz_path=PHSF_DATA_PATH, encoder=encoder, transform=pure_transform_standard)
-
-        # Wagowanie
-        datasets_to_combine = [ds_e]
-        weights = []
-        has_phsf = phsf_dataset is not None and len(phsf_dataset) > 0
-        has_pure = len(ds_p_train_wrapped) > 0
-
-        w_e = 0.6 if has_phsf else 0.8  
-        w_p = (0.1 if has_phsf else 0.2) if has_pure else 0.0
-        if not has_pure:
-            w_e += 0.1 if has_phsf else 0.2
-
-        weights.extend([w_e / len(ds_e)] * len(ds_e))
-
-        if has_pure:
-            datasets_to_combine.append(ds_p_train_wrapped)
-            weights.extend([w_p / len(ds_p_train_wrapped)] * len(ds_p_train_wrapped))
-
-        if has_phsf:
-            datasets_to_combine.append(phsf_dataset)
-            weights.extend([0.3 / len(phsf_dataset)] * len(phsf_dataset))
-
-        combined = ConcatDataset(datasets_to_combine)
-        sampler = WeightedRandomSampler(weights, num_samples=len(combined), replacement=True)
-        loader = DataLoader(combined, batch_size=BATCH_SIZE, sampler=sampler, num_workers=MAIN_WORKERS, pin_memory=True)
-
-        train_and_save(model, loader, test_loader, num_classes, device, MAIN_EPOCHS,
-                       final_save_path, current_zone_map, None, 3, INITIAL_LR, "MAIN", checkpoint)
-
-    elif phase_id == 2:
-        tqdm.write(f"[{now()}] Faza FINE_TUNE: Domena realna (PURE + PHSF)")
-
-        # Walidacja PURE
-        pure_test_transform = v2.Compose([
-            v2.ToImage(),
-            v2.Resize(IMAGE_SIZE, antialias=True),
-            v2.ToDtype(torch.float32, scale=True),
-            v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD)
-        ])
-
-        # Ładujemy dane dwa razy: z i bez augmentacji
-        full_ds_p_train = HardCharsDataset(root_dir=CRNN_CUSTOM_SAMPLES, encoder=encoder, case_type="pure", transform=pure_transform_standard)
-        full_ds_p_val = HardCharsDataset(root_dir=CRNN_CUSTOM_SAMPLES, encoder=encoder, case_type="pure", transform=pure_test_transform)
-        
-        train_p_len = int(0.9 * len(full_ds_p_train))
-        val_p_len = len(full_ds_p_train) - train_p_len
-        
-        # Generujemy indeksy podziału
-        generator = torch.Generator().manual_seed(3407)
-        indices = list(range(len(full_ds_p_train)))
-        train_indices, val_indices = torch.utils.data.random_split(indices, [train_p_len, val_p_len], generator=generator)
-        
-        # Tworzymy podzbiory z właściwymi transformacjami
-        ds_p_train = torch.utils.data.Subset(full_ds_p_train, train_indices.indices)
-        ds_p_val = torch.utils.data.Subset(full_ds_p_val, val_indices.indices)
-        
-        ds_p_train_wrapped = UniversalContextWrapper(ds_p_train)
-        
-        # Zabezpieczenie ciągłości loadera walidacyjnego na wypadek wznowienia od Fazy 2
-        if len(ds_p_val) > 0:
-            train_and_save.loader_pure_val = DataLoader(UniversalContextWrapper(ds_p_val), batch_size=BATCH_SIZE, shuffle=False)
-    
-        ds_e = UniversalContextWrapper(EMNISTWithContext(
-            datasets.EMNIST(root=DATA_ROOT_EMNIST, split='byclass', train=True, transform=emnist_transform_aggressive),
-            encoder, current_zone_map))
-
-        phsf_raw = PHSFDataset(npz_path=PHSF_DATA_PATH, encoder=encoder, transform=pure_transform_standard)
-        
-        datasets_to_combine = [ds_e]
-        weights = []
-        has_phsf = phsf_raw is not None and len(phsf_raw) > 0
-        has_pure = len(ds_p_train_wrapped) > 0
-
-        w_e = 0.1 if has_phsf else 0.2  # eMNIST tylko jako kotwica
-        w_p = (0.6 if has_phsf else 0.8) if has_pure else 0.0
-        if not has_pure:
-            w_e += 0.6 if has_phsf else 0.8
-
-        weights.extend([w_e / len(ds_e)] * len(ds_e))
-
-        if has_pure:
-            datasets_to_combine.append(ds_p_train_wrapped)
-            weights.extend([w_p / len(ds_p_train_wrapped)] * len(ds_p_train_wrapped))
-
-        if has_phsf:
-            ds_phsf = UniversalContextWrapper(phsf_raw)
-            datasets_to_combine.append(ds_phsf)
-            weights.extend([0.4 / len(ds_phsf)] * len(ds_phsf))
-
-        combined = ConcatDataset(datasets_to_combine)
-        sampler = WeightedRandomSampler(weights, num_samples=len(combined), replacement=True)
-        loader = DataLoader(combined, batch_size=BATCH_SIZE, sampler=sampler, num_workers=FINE_WORKERS, pin_memory=True)
-
-        train_and_save(model, loader, test_loader, num_classes, device, FINE_TUNE_EPOCHS,
-                       final_save_path, current_zone_map, None, 3, FINE_TUNE_LR, "FINE_TUNE", checkpoint)
-        
-
-    elif phase_id == 3:
-        tqdm.write(f"[{now()}] Faza HARD_MINING: Hard Negative Mining na Błędach CRNN + PURE + PHSF, bez eMNIST.")
-
-        if not os.path.exists(CRNN_CUSTOM_SAMPLES) or len(os.listdir(CRNN_CUSTOM_SAMPLES)) == 0:
-            tqdm.write(f"Brak wycinków CRNN w {CRNN_CUSTOM_SAMPLES}. Upewnij się, że CRNN zakończył eksport.")
-
-        clean_eval_transform = v2.Compose([
-            v2.ToImage(),
-            v2.Resize(IMAGE_SIZE, antialias=True),
-            v2.ToDtype(torch.float32, scale=True),
-            v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD),
-        ])
-
-        full_ds_h_train = HardCharsDataset(CRNN_CUSTOM_SAMPLES, encoder, "hard_case", crnn_error_transform)
-        full_ds_h_val = HardCharsDataset(CRNN_CUSTOM_SAMPLES, encoder, "hard_case", clean_eval_transform)
-
-        if len(full_ds_h_train) > 1:
-            train_h_len = max(1, int(0.9 * len(full_ds_h_train)))
-            val_h_len = len(full_ds_h_train) - train_h_len
-            gen_h = torch.Generator().manual_seed(3407)
-            h_train_idx, h_val_idx = torch.utils.data.random_split(
-                list(range(len(full_ds_h_train))), [train_h_len, val_h_len], generator=gen_h
-            )
-            ds_h = UniversalContextWrapper(torch.utils.data.Subset(full_ds_h_train, h_train_idx.indices))
-            ds_h_val = UniversalContextWrapper(torch.utils.data.Subset(full_ds_h_val, h_val_idx.indices))
-            train_and_save.loader_hard_val = DataLoader(ds_h_val, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
-        else:
-            ds_h = UniversalContextWrapper(full_ds_h_train) if len(full_ds_h_train) > 0 else None
-
-        full_ds_p_train = HardCharsDataset(CRNN_CUSTOM_SAMPLES, encoder, "pure", pure_transform_standard)
-        full_ds_p_val = HardCharsDataset(CRNN_CUSTOM_SAMPLES, encoder, "pure", clean_eval_transform)
-        if len(full_ds_p_train) > 1:
-            train_p_len = max(1, int(0.9 * len(full_ds_p_train)))
-            val_p_len = len(full_ds_p_train) - train_p_len
-            gen_p = torch.Generator().manual_seed(3407)
-            p_train_idx, p_val_idx = torch.utils.data.random_split(
-                list(range(len(full_ds_p_train))), [train_p_len, val_p_len], generator=gen_p
-            )
-            ds_p = UniversalContextWrapper(torch.utils.data.Subset(full_ds_p_train, p_train_idx.indices))
-            if train_and_save.loader_pure_val is None and val_p_len > 0:
-                ds_p_val = UniversalContextWrapper(torch.utils.data.Subset(full_ds_p_val, p_val_idx.indices))
-                train_and_save.loader_pure_val = DataLoader(ds_p_val, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
-        else:
-            ds_p = UniversalContextWrapper(full_ds_p_train) if len(full_ds_p_train) > 0 else None
-
-        ds_e = UniversalContextWrapper(cached_emnist_train)
-
-        phsf_raw = PHSFDataset(npz_path=PHSF_DATA_PATH, encoder=encoder, transform=pure_transform_standard)
-        ds_phsf = UniversalContextWrapper(phsf_raw) if len(phsf_raw.samples) > 0 else None
-
-        loader_hard = build_hard_mining_loader(
-            ds_emnist=ds_e,
-            ds_hard=ds_h,
-            ds_pure=ds_p,
-            ds_phsf=ds_phsf,
-            batch_size=BATCH_SIZE
-        )
-
-        crnn_weights = torch.ones(num_classes).to(device)
-        polish_indices = [encoder.char_to_idx[c] for c in "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ" if c in encoder.char_to_idx]
-        for idx in polish_indices:
-            crnn_weights[idx] = 2.5
-
-        model.freeze_backbone()
-
-        if loader_hard is not None:
-            train_and_save(model, loader_hard, test_loader, num_classes, device, HARD_MINING_EPOCHS,
-                           final_save_path, current_zone_map, crnn_weights, 3, HARD_MINING_LR, "HARD_MINING", checkpoint)
-        else:
-            tqdm.write(f"[{now()}] Pominięto trening HARD_MINING z powodu braku danych w loaderze.")
-
-    with open(flag_path, 'w') as f:
-        f.write('done')
-
-    gc.collect()
-
-    clear_system_memory()
+    tqdm.write(f'[{now()}] Ziarno losowości ustawione na: {seed}')
+
+
+def _eval_pure_vision(
+    model_eval,
+    loader_eval,
+    device,
+    encoder,
+    *,
+    num_iterations=3,
+    class_mask=None,
+    max_steps=None,
+    desc=None,
+    empty_cer=1.0,
+):
+    """ Ewaluacja modelu wyłącznie z obrazu i granic stref; zwraca (CER, ACC w %). """
+    if loader_eval is None or len(loader_eval) == 0:
+        return empty_cer, 0.0
+    model_eval.eval()
+    iterator = tqdm(loader_eval, desc=desc, leave=False) if desc else loader_eval
+    tot_cer, tot_acc, tot_cnt = 0.0, 0.0, 0
+
+    with torch.no_grad():
+        for j, batch in enumerate(iterator):
+            if max_steps is not None and j >= max_steps:
+                break
+            b_cuda = [b.to(device) if torch.is_tensor(b) else b for b in batch]
+            inp, tgt, _, bnd, *rest = b_cuda
+            l_id = rest[3] if len(rest) > 3 else None
+            scores = model_eval(
+                inp, word_context=None, confidence=None, crnn_probs=None,
+                boundaries=bnd, num_iterations=num_iterations, lang_id=l_id,
+            )["norms"].clone()
+            if scores.size(1) > 1:
+                scores[:, 0] = -1.0
+            if class_mask is not None:
+                scores = scores.masked_fill(~class_mask.unsqueeze(0), -1.0)
+            preds = torch.argmax(scores, dim=1).view(-1)
+            tgt = tgt.view(-1)
+            tot_acc += (preds == tgt).sum().item()
+            tot_cer += calculate_cer(preds, tgt, encoder) * tgt.size(0)
+            tot_cnt += tgt.size(0)
+
+    return (tot_cer / tot_cnt, (tot_acc / tot_cnt) * 100.0) if tot_cnt > 0 else (empty_cer, 0.0)
 
 
 if __name__ == "__main__":
     seed_everything()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
     tqdm.write(f"[{now()}] Start systemu CapsNet. Urządzenie obliczeniowe: {str(device).upper()}")
-
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
-
+    # Inicjalizacja enkodera znaków i mapowania stref dla CapsNet
     encoder = CharLabelEncoder()
     num_classes = encoder.get_num_classes()
     current_zone_map = get_zone_mapping(encoder)
-
+    # Inicjalizacja modelu CapsNet z odpowiednią liczbą klas i przeniesienie go na wybrane urządzenie
+    model = CapsNet(num_classes).to(device)
     # Przyspieszenie operacji konwolucyjnych i mnożeń macierzowych bez modyfikacji grafu modelu
     if torch.cuda.is_available():
         torch.backends.cudnn.benchmark = True
         torch.set_float32_matmul_precision("high")
+    tqdm.write(f"[{now()}] Inicjalizacja połączenia ze zbiorem EMNIST.")
+    datasets.EMNIST(root=DATA_ROOT_EMNIST, split='byclass', train=True, download=True)
 
-    model = CapsNet(num_classes).to(device)
+    if not os.path.isdir(CRNN_CUSTOM_SAMPLES):
+        tqdm.write(
+            f"[{now()}] Folder bazowy {CRNN_CUSTOM_SAMPLES} nie istnieje. "
+            f"Używam standardowej normalizacji EMNIST ({EMNIST_NORM_MEAN[0]:.4f}, {EMNIST_NORM_STD[0]:.4f})."
+        )
 
-    tqdm.write(f"[{now()}] Inicjalizacja połączenia ze zbiorem eMNIST.")
-    base_emnist = datasets.EMNIST(root=DATA_ROOT_EMNIST, split='byclass', train=True, download=True, transform=EMNIST_TRANSFORM)
-    cached_emnist_train = EMNISTWithContext(base_emnist, encoder, current_zone_map)
+    # Stały zbiór testowy z normalizacją EMNIST i czystymi wycinkami PURE/PHSF do oceny modelu po każdej epoce
+    _eval_tfms = build_stage_transforms()
+    emnist_test_transform = _eval_tfms["emnist_eval"]
+    hard_test_transform = _eval_tfms["clean_eval"]
+    # Deterministyczny, reprezentatywny podzbiór walidacyjny EMNIST
+    ds_test_raw = datasets.EMNIST(
+        root=DATA_ROOT_EMNIST,
+        split="byclass",
+        train=False,
+        download=True,
+        transform=None,
+    )
+    ds_test_full = EMNISTWithContext(ds_test_raw, encoder, current_zone_map,
+                                      runtime_transform=emnist_test_transform, cache=False)
 
-    # Logika wyszukiwania klas w nowej strukturze
-    if not os.path.exists(CRNN_CUSTOM_SAMPLES):
-        print(f"[{now()}] Folder bazowy {CRNN_CUSTOM_SAMPLES} nie istnieje. Używam domyślnej normalizacji eMNIST.")
-        my_mean, my_std = [0.1307], [0.3081]
+    # Ograniczenie liczby próbek walidacyjnych EMNIST do STEPS_LIMIT * BATCH_SIZE, jeśli ustawiono limit
+    max_emnist_val_samples = (
+        min(len(ds_test_full), int(VAL_STEPS_LIMIT) * int(BATCH_SIZE))
+        if (VAL_STEPS_LIMIT is not None and int(VAL_STEPS_LIMIT) > 0)
+        else len(ds_test_full)
+    )
+    if max_emnist_val_samples < len(ds_test_full):
+        val_perm_gen = torch.Generator().manual_seed(3407)
+        emnist_val_indices = torch.randperm(len(ds_test_full), generator=val_perm_gen)[:max_emnist_val_samples].tolist()
+        ds_test_subset = torch.utils.data.Subset(ds_test_full, emnist_val_indices)
     else:
-        # Sprawdzamy, czy folder faktycznie zawiera podfolder 'pure', na którym liczymy statystyki
-        actual_classes = [
-            d for d in os.listdir(CRNN_CUSTOM_SAMPLES)
-            if os.path.isdir(os.path.join(CRNN_CUSTOM_SAMPLES, d)) and d != 'dummy'
-        ]
+        ds_test_subset = ds_test_full
 
-        if not actual_classes:
-            print(f"[{now()}] Brak folderów znaków w {CRNN_CUSTOM_SAMPLES}. Fallback: parametry eMNIST.")
-            my_mean, my_std = [0.1307], [0.3081]
-        else:
-            temp_ds = HardCharsDataset(
-                root_dir=CRNN_CUSTOM_SAMPLES,
-                encoder=CharLabelEncoder(),
-                case_type="pure",
-                transform=base_transform
-            )
-
-            if len(temp_ds) > 0:
-                # Tworzymy loader
-                temp_loader = DataLoader(
-                    temp_ds,
-                    batch_size=64,
-                    shuffle=False,
-                    collate_fn=safe_collate_fn,
-                    num_workers=0
-                )
-                my_mean, my_std = calculate_stats(temp_loader)
-                print(f"[{now()}] Obliczone statystyki dla {len(temp_ds)} wycinków PURE: Mean={my_mean:.4f}, Std={my_std:.4f}")
-            else:
-                print(f"[{now()}] Podfoldery 'pure' są puste. Fallback na eMNIST.")
-                my_mean, my_std = [EMNIST_NORM_MEAN], [EMNIST_NORM_STD]
-
-    # Stały zbiór testowy
-    emnist_test_transform = v2.Compose([
-        v2.ToImage(),
-        v2.Lambda(prepare_emnist_sample),
-        v2.Resize(IMAGE_SIZE, antialias=True),
-        v2.ToDtype(torch.float32, scale=True),
-        v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD)
-    ])
-
-    # W fazie hard mining używamy transformacji agresywnej, by model nie polegał na łatwych cechach
-    hard_test_transform = v2.Compose([
-        v2.ToImage(),
-        v2.Resize(IMAGE_SIZE, antialias=True),
-        v2.ToDtype(torch.float32, scale=True),
-        v2.Normalize(mean=EMNIST_NORM_MEAN, std=EMNIST_NORM_STD)
-    ])
-
-    # Testowy zbiór używający eMNIST do oceny na idealnych danych, nie wyciętych przez CRNN
-    ds_test_raw = datasets.EMNIST(root=DATA_ROOT_EMNIST, split='byclass', train=False,
-                                  download=True, transform=emnist_test_transform)
-
-    # Zbiór testowy eMNIST z kontekstem i ujednoliconą strukturą 8-elementową
-    translated_emnist = UniversalContextWrapper(EMNISTWithContext(ds_test_raw, encoder, current_zone_map))
+    # Zbiory zwracają jednolity format 8-elementowy, więc dodatkowy adapter nie jest potrzebny.
     test_loader = DataLoader(
-        dataset=translated_emnist,
+        ds_test_subset,
         batch_size=BATCH_SIZE,
         shuffle=False,
-        num_workers=0
+        num_workers=0,
+        pin_memory=torch.cuda.is_available(),
     )
-
     # Mapowanie flag
     flags = {
         1: os.path.join(CHECKPOINT_DIR, "completed_Sam_eMNIST.flag"),
         2: os.path.join(CHECKPOINT_DIR, "completed_Fine-tune+PURE.flag"),
         3: os.path.join(CHECKPOINT_DIR, "completed_Hard-mining_na_bledach_CRNN.flag")
     }
-
     best_cer = float('inf')
     final_save_path = os.path.join(CHECKPOINT_DIR, MODEL_NAME)
 
-    # Sprawdzamy od tyłu, która faza
-    start_phase = 1
-    if os.path.exists(flags[3]):
-        start_phase = 4
-    elif os.path.exists(flags[2]):
-        start_phase = 3
-    elif os.path.exists(flags[1]):
-        start_phase = 2
+    """ Sprawdzamy, czy wymuszone jest pełne przetrenowanie modelu CapsNet poprzez zmienną środowiskową FORCE_CAPSNET_RETRAIN=1, 
+        jest to przydatne, przy pełnym treningu od nowa. """
+    force_full_retrain = os.getenv("FORCE_CAPSNET_RETRAIN", "0") == "1"
+    phase_best_files = {
+        1: final_save_path.replace(".pth", "_main_best.pth"),
+        2: final_save_path.replace(".pth", "_fine_tune_best.pth"),
+        3: final_save_path.replace(".pth", "_hard_mining_best.pth"),
+    }
+    # Próba odtworzenia głównego pliku wag z najlepszego checkpointu fazowego przed decyzją o pełnym resecie
+    if not force_full_retrain and not os.path.exists(final_save_path):
+        recovery_candidates = [
+            phase_best_files[3],
+            phase_best_files[2],
+            phase_best_files[1],
+            final_save_path.replace(".pth", "_latest.pth"),
+        ]
+        for cand_path in recovery_candidates:
+            if os.path.exists(cand_path):
+                try:
+                    with open(cand_path, "rb") as f_src, open(final_save_path, "wb") as f_dst:
+                        f_dst.write(f_src.read())
+                    tqdm.write(
+                        f"[{now()}] Odtworzono brakujący {os.path.basename(final_save_path)} "
+                        f"z checkpointu {os.path.basename(cand_path)}."
+                    )
+                    break
+                except OSError as e:
+                    tqdm.write(f"[{now()}] Nie udało się odtworzyć {final_save_path} z {cand_path}: {e}")
+    crnn_samples_newer = False
+    if os.path.exists(final_save_path) and os.path.isdir(CRNN_CUSTOM_SAMPLES):
+        ckpt_mtime = os.path.getmtime(final_save_path)
+        latest_sample_mtime = 0.0
+        has_any_sample = False
+        for root_dir, _, file_names in os.walk(CRNN_CUSTOM_SAMPLES):
+            for fname in file_names:
+                if fname.lower().endswith((".png", ".jpg", ".jpeg", ".npz", ".pt", ".pth")):
+                    fpath = os.path.join(root_dir, fname)
+                    try:
+                        fmtime = os.path.getmtime(fpath)
+                        has_any_sample = True
+                        if fmtime > latest_sample_mtime:
+                            latest_sample_mtime = fmtime
+                    except OSError:
+                        continue
+        crnn_samples_newer = has_any_sample and (latest_sample_mtime > (ckpt_mtime + 2.0))
+
+    def _remove_checkpoints(paths):
+        """ Usuwa wskazane flagi i checkpointy z logowaniem błędów I/O. """
+        removed = []
+        for target in paths:
+            if os.path.exists(target):
+                try:
+                    os.remove(target)
+                    removed.append(os.path.basename(target))
+                except OSError as e:
+                    tqdm.write(f"[{now()}] Nie udało się usunąć {target}: {e}")
+        return removed
+
+    # Pełny reset od fazy 1, lub reset faz 2-3 po eksporcie nowych wycinków CRNN.
+    if not os.path.exists(final_save_path) or force_full_retrain:
+        reset_targets = list(flags.values()) + list(phase_best_files.values()) + [
+            final_save_path.replace(".pth", "_latest.pth")]
+        if force_full_retrain:
+            reset_targets.append(final_save_path)
+        removed = _remove_checkpoints(reset_targets)
+        if removed:
+            tqdm.write(f"[{now()}] Reset pełnego treningu CapsNet — usunięto: {removed}.")
+        start_phase = 1
+    elif crnn_samples_newer:
+        removed = _remove_checkpoints(target for phase in (2, 3) for target in (flags[phase], phase_best_files[phase]))
+        tqdm.write(f"[{now()}] Wykryto nowe wycinki CRNN — reset faz 2-3: {removed}.")
+        start_phase = 2 if os.path.exists(flags[1]) else 1
+    else:
+        # Wznawiamy od fazy następującej po ostatniej ukończonej.
+        start_phase = 1 + max((phase for phase, path in flags.items() if os.path.exists(path)), default=0)
 
     # Uruchomienie pętli faz
     if start_phase <= 3:
@@ -3249,95 +3023,140 @@ if __name__ == "__main__":
     else:
         tqdm.write(f"[{now()}] Wszystkie fazy treningu zostały już ukończone.")
 
-    #  Wczytanie najlepszego modelu zapisanego w CHECKPOINT_DIR
+    # Wczytanie najlepszego modelu zapisanego w CHECKPOINT_DIR
     if os.path.exists(final_save_path):
         try:
             tqdm.write(f"[{now()}] Wykryto istniejący model. Wczytywanie stanu.")
-            checkpoint = torch.load(final_save_path, map_location=device)
+            checkpoint = _load_checkpoint(final_save_path, map_location=device)
 
             if checkpoint:
-                if 'model_state' in checkpoint:
+                if isinstance(checkpoint, dict) and 'model_state' in checkpoint:
                     model.load_state_dict(checkpoint['model_state'], strict=False)
-                    best_cer = checkpoint.get('best_val_cer', checkpoint.get('best_cer', float('inf')))
+                    raw_best_cer = checkpoint.get('best_val_cer')
+                    if raw_best_cer is None:
+                        raw_best_cer = checkpoint.get('best_cer')
+                    best_cer = float(raw_best_cer) if raw_best_cer is not None else float('inf')
                     tqdm.write(f"[{now()}] Wagi załadowane. Rekord CER do pobicia: {best_cer * 100:.2f}%")
-
                 tqdm.write(f"[{now()}] Planowany INITIAL_LR dla tej fazy: {INITIAL_LR}")
         except Exception as e:
             tqdm.write(f"[{now()}] Nie udało się wczytać pliku: {e}")
             checkpoint = {}
-
     model.eval()
 
-    # Ewaluacja na ogólnym zbiorze testowym eMNIST
-    tqdm.write(f"[{now()}] Testowanie na eMNIST.")
-    emnist_cer, emnist_acc = calculate_cer_on_hard_cases(model, test_loader, device, encoder, "EMNIST Test")
+    # Ewaluacja na ogólnym zbiorze testowym EMNIST (filtr języka angielskiego: 62 klasy ASCII)
+    tqdm.write(f"[{now()}] Testowanie na EMNIST (język angielski: 62 klasy ASCII).")
+    emnist_en_chars = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 
-    hard_data_path = os.path.join(CRNN_CUSTOM_SAMPLES, "hard_case")
+    def _emnist_en_language_hook(_module, _inputs, output):
+        """ Maskuje klasy spoza angielskiego alfabetu i cyfr w ewaluacji EMNIST. """
+        if not isinstance(output, dict) or "probs" not in output:
+            return output
+        probs = output["probs"]
+        num_cls = probs.size(1)
+        en_mask = torch.zeros((1, num_cls), dtype=torch.bool, device=probs.device)
+        for cls_idx, ch in encoder.idx_to_char.items():
+            if 0 <= cls_idx < num_cls and ch in emnist_en_chars:
+                en_mask[0, cls_idx] = True
+        masked_output = dict(output)
+        masked_output["probs"] = probs * en_mask.to(probs.dtype)
+        return masked_output
 
-    # Ładowanie zbioru HardCharsDataset (struktura: CRNN_CUSTOM_SAMPLES/<znak>/hard_case)
+    # Rejestracja hooka dla filtrowania języka angielskiego w EMNIST, żeby model nie przewidywał polskich znaków w tym teście
+    emnist_hook = model.register_forward_hook(_emnist_en_language_hook)
+    try:
+        # Próbujemy obliczyć CER i dokładność na zbiorze testowym EMNIST
+        emnist_cer, emnist_acc, emnist_preds, emnist_labels = calculate_cer_on_hard_cases(
+            model, test_loader, device, encoder, "EMNIST Test", return_predictions=True
+        )
+    finally:
+        emnist_hook.remove()
+
+    # Ładowanie zbiorów HardCharsDataset (wyłącznie wydzielona część walidacyjna 10%, bez wycieku próbek treningowych)
     final_hard_loader = None
-    if os.path.exists(CRNN_CUSTOM_SAMPLES) and len(os.listdir(CRNN_CUSTOM_SAMPLES)) > 0:
-        ds_hard_final = HardCharsDataset(
+    final_pure_loader = None
+    hard_cer, hard_acc = None, None
+    pure_cer, pure_acc = None, None
+
+    def _pure_vision_eval(model_eval, loader_eval, desc_eval):
+        """ Ewaluacja modelu na danym loaderze. """
+        if loader_eval is None or len(loader_eval) == 0:
+            return 0.0, 0.0
+        model_eval.eval()
+        tot_cer, tot_acc, tot_cnt = 0.0, 0.0, 0
+        with torch.no_grad():
+            for batch in tqdm(loader_eval, desc=desc_eval, leave=False):
+                b_cuda = [b.to(device) if torch.is_tensor(b) else b for b in batch]
+                inp, tgt, _, bnd, *rest = b_cuda
+                l_id = rest[3] if len(rest) > 3 else None
+                out = model_eval(inp, word_context=None, confidence=None, crnn_probs=None, boundaries=bnd, lang_id=l_id)
+                probs = out["probs"].clone()
+                probs[:, 0] = -1.0
+                preds = torch.argmax(probs, dim=1).view(-1)
+                tgt = tgt.view(-1)
+                tot_acc += (preds == tgt).sum().item()
+                tot_cer += calculate_cer(preds, tgt, encoder) * tgt.size(0)
+                tot_cnt += tgt.size(0)
+        return (tot_cer / tot_cnt, (tot_acc / tot_cnt) * 100.0) if tot_cnt > 0 else (0.0, 0.0)
+
+    # Jeśli istnieje folder z wycinkami CRNN, tworzymy zbiór walidacyjny dla wątpliwych przypadków i czystych wycinków
+    if os.path.isdir(CRNN_CUSTOM_SAMPLES) and len(os.listdir(CRNN_CUSTOM_SAMPLES)) > 0:
+        crnn_cache = getattr(run_phase, "_crnn_samples_cache", {})
+        crnn_abs_dir = os.path.normcase(os.path.abspath(CRNN_CUSTOM_SAMPLES))
+        encoder_key = tuple(encoder.char_list)
+        ds_hard_all = HardCharsDataset(
             root_dir=CRNN_CUSTOM_SAMPLES,
             encoder=encoder,
             case_type="hard_case",
-            transform=hard_test_transform
+            transform=hard_test_transform,
+            zone_map=current_zone_map,
+            prevalidated_samples=crnn_cache.get((crnn_abs_dir, "hard_case", encoder_key)),
         )
 
-        if len(ds_hard_final) > 0:
-            final_hard_loader = DataLoader(
-                ds_hard_final,
-                batch_size=BATCH_SIZE,
-                shuffle=False,
-                num_workers=0,
-                pin_memory=False
-            )
-
-            tqdm.write(f"[{now()}] Testowanie na pełnym zbiorze wątpliwych dla CRNN.")
-            hard_cer, hard_acc = calculate_cer_on_hard_cases(model, final_hard_loader, device, encoder, "Poprawa wątpliwości CRNN")
+        # Dzielimy zbiór wątpliwych przypadków bez wycieku danych
+        if len(ds_hard_all) > 1:
+            _, va_h_indices = _hard_split_indices(len(ds_hard_all))
+            ds_hard_final = torch.utils.data.Subset(ds_hard_all, va_h_indices)
         else:
-            hard_cer, hard_acc = 0.0, 0.0
-            print("Zbiór hard_case jest pusty lub nie istnieje.")
+            ds_hard_final = None  # Pojedynczej próbki treningowej nie uznajemy za walidację.
+
+        # Testowanie ostatecznych wyników
+        if ds_hard_final is not None and len(ds_hard_final) > 0:
+            final_hard_loader = DataLoader(ds_hard_final, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+            tqdm.write(f"[{now()}] Testowanie na zbiorze walidacyjnym wątpliwych dla CRNN ({len(ds_hard_final)} próbek).")
+            hard_cer, hard_acc = _pure_vision_eval(model, final_hard_loader, "Poprawa wątpliwości CRNN (VAL)")
+
+        # To samo na PURE
+        ds_pure_all = HardCharsDataset(
+            root_dir=CRNN_CUSTOM_SAMPLES,
+            encoder=encoder,
+            case_type="pure",
+            transform=hard_test_transform,
+            zone_map=current_zone_map,
+            prevalidated_samples=crnn_cache.get((crnn_abs_dir, "pure", encoder_key)),
+        )
+        _, ds_pure_final, _, _ = split_pure_train_val(
+            ds_pure_all, ds_pure_all, seed=3407, val_ratio=0.1, balance_train=False
+        )
+
+        if ds_pure_final is not None and len(ds_pure_final) > 0:
+            final_pure_loader = DataLoader(ds_pure_final, batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
+            tqdm.write(f"[{now()}] Testowanie na zbiorze walidacyjnym czystych wycinków CRNN ({len(ds_pure_final)} próbek).")
+            pure_cer, pure_acc = _pure_vision_eval(model, final_pure_loader, "Czyste wycinki CRNN (PURE VAL)")
     else:
-        hard_cer, hard_acc = 0.0, 0.0
-        print("Brak folderu wycinków CRNN lub brak w nim danych.")
+        tqdm.write('Brak folderu wycinków CRNN lub brak w nim danych.')
 
-    # Wyświetlenie tabeli wyników
-    print(f"RAPORT SKUTECZNOŚCI")
-    print(f" Zbiór eMNIST               - CER: {emnist_cer * 100:.2f}% | Celność: {emnist_acc:.2f}%")
-    print(f" Zbiór wątpliwych dla CRNN  - CER: {hard_cer * 100:.2f}% | Celność: {hard_acc:.2f}%")
-
+    # Raport do konsoli i na dysk zawiera tę samą informację o wszystkich zbiorach.
+    results = [("Zbiór EMNIST", "EMNIST", emnist_cer, emnist_acc),
+               ("Zbiór czystych CRNN (PURE)", "Czyste (PURE)", pure_cer, pure_acc),
+               ("Zbiór wątpliwych dla CRNN", "Problematyczne", hard_cer, hard_acc)]
+    tqdm.write("RAPORT SKUTECZNOŚCI")
     with open(os.path.join(OUTPUT_ROOT, "final_results_summary.txt"), "w", encoding="utf-8") as f:
-        f.write(f"Data raportu: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-        f.write(f" eMNIST         - CER: {emnist_cer * 100:.2f}%, ACC: {emnist_acc:.2f}%\n")
-        f.write(f" Problematyczne - CER: {hard_cer * 100:.2f}%, ACC: {hard_acc:.2f}%\n")
-
-    # Wizualizacje
-    print(f"[{now()}] Generowanie wizualizacji testowych.")
-    visual_test(model, test_loader, device, encoder)
-
-    # Macierz pomyłek dla eMNIST
-    os.makedirs(MATRIX_PATH, exist_ok=True)
-    emnist_plot_path = os.path.join(MATRIX_PATH, "confusion_matrix_emnist.png")
-
-    print(f"[{now()}] Generowanie macierzy pomyłek eMNIST.")
-    generate_confusion_matrix(model, test_loader, device, encoder, emnist_plot_path)
-
-    # Dodatkowa macierz pomyłek dla trudnych przypadków
-    if hard_cer > 0:
-        if isinstance(final_hard_loader, DataLoader):
-            # Sprawdzamy, czy dataset nie jest pusty (bezpieczny dostęp)
-            dataset = final_hard_loader.dataset
-            if dataset is not None and len(dataset) > 0:  # type: ignore
-                hard_plot_path = os.path.join(MATRIX_PATH, "confusion_matrix_hard_cases.png")
-
-                print(f"[{now()}] Generowanie macierzy pomyłek dla zbioru Hard Mining.")
-                generate_confusion_matrix(
-                    model=model,
-                    loader=final_hard_loader,
-                    device=device,
-                    encoder=encoder,
-                    save_path=hard_plot_path
-                )
-        else:
-            print(f"[{now()}] Pominięto macierz Hard Mining: loader jest pusty lub nie istnieje.")
+        f.write(f"Data raportu: {now()}\n")
+        for console_name, file_name, cer, acc in results:
+            if cer is None:
+                perf = "brak niezależnych próbek walidacyjnych"
+                tqdm.write(f" {console_name:<26} - {perf}")
+                f.write(f" {file_name:<14} - {perf}\n")
+            else:
+                tqdm.write(f" {console_name:<26} - CER: {cer * 100:.2f}% | Celność: {acc:.2f}%")
+                f.write(f" {file_name:<14} - CER: {cer * 100:.2f}%, ACC: {acc:.2f}%\n")

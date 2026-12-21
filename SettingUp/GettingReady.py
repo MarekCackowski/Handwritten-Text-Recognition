@@ -1,3 +1,4 @@
+from tqdm import tqdm
 import os
 import shutil
 import re
@@ -18,7 +19,7 @@ def sanitize_filename(text):
 
 def parse_iam_xml(xml_folder):
     mapping = {}
-    print("Parsing XML...")
+    tqdm.write('Parsing XML...')
     for root, _, files in os.walk(xml_folder):
         for f in files:
             if f.endswith(".xml"):
@@ -40,7 +41,7 @@ def rename_dataset_clean():
     if not os.path.exists(OUTPUT_FOLDER):
         os.makedirs(OUTPUT_FOLDER)
 
-    print(f"Renaming files into {OUTPUT_FOLDER}...")
+    tqdm.write(f'Renaming files into {OUTPUT_FOLDER}...')
 
     # Track counts to handle duplicates efficiently
     # Format: { "The": 5, "Cat": 2 }
@@ -73,9 +74,9 @@ def rename_dataset_clean():
                     count += 1
 
                     if count % 1000 == 0:
-                        print(f"Processed {count} images...")
+                        tqdm.write(f'Processed {count} images...')
 
-    print("Done!")
+    tqdm.write('Done!')
 
 if __name__ == "__main__":
     rename_dataset_clean()

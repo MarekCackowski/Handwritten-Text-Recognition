@@ -1,3 +1,4 @@
+from tqdm import tqdm
 import os
 import cv2 as cv
 import numpy as np
@@ -43,7 +44,7 @@ def process_single_image(img_path, img_h, img_w):
         img_tensor = (img_tensor - 0.5) / 0.5
         return img_tensor.astype(np.float32)
     except Exception as e:
-        print(f"Błąd przetwarzania {img_path}: {e}")
+        tqdm.write(f'Błąd przetwarzania {img_path}: {e}')
         return None
 
 
@@ -58,7 +59,7 @@ def write_batch_to_hdf5(grp, images, labels, current_count):
 
 
 def process_and_save_split(hdf5_file, group_name, paths, labels_list):
-    print(f"[{now()}] Start sekcji '{group_name}' ({len(paths)} obrazów)...")
+    tqdm.write(f"[{now()}] Start sekcji '{group_name}' ({len(paths)} obrazów)...")
     grp = hdf5_file.create_group(group_name)
     grp.create_dataset('images', shape=(0, 1, IMAGE_HEIGHT, IMAGE_WIDTH),
                        maxshape=(None, 1, IMAGE_HEIGHT, IMAGE_WIDTH),
@@ -80,19 +81,19 @@ def process_and_save_split(hdf5_file, group_name, paths, labels_list):
             total_saved = write_batch_to_hdf5(grp, buffer_imgs, buffer_labels, total_saved)
             buffer_imgs, buffer_labels = [], []
             if i % 5000 == 0:
-                print(f"[{now()}] {group_name}: {i}/{len(paths)} zapisano.")
+                tqdm.write(f'[{now()}] {group_name}: {i}/{len(paths)} zapisano.')
 
     if buffer_imgs:
         total_saved = write_batch_to_hdf5(grp, buffer_imgs, buffer_labels, total_saved)
-    print(f"[{now()}] Gotowe '{group_name}'. Razem: {total_saved}")
+    tqdm.write(f"[{now()}] Gotowe '{group_name}'. Razem: {total_saved}")
 
 
 def generate_dataset():
     if not os.path.exists(INDEX_FILE):
-        print(f"[!] BŁĄD: Nie znaleziono pliku indeksu: {INDEX_FILE}")
+        tqdm.write(f'[!] BŁĄD: Nie znaleziono pliku indeksu: {INDEX_FILE}')
         return
 
-    print(f"[{now()}] Wczytywanie etykiet z pliku tekstowego...")
+    tqdm.write(f'[{now()}] Wczytywanie etykiet z pliku tekstowego...')
     all_png_paths = []
     all_labels = []
 
@@ -109,9 +110,9 @@ def generate_dataset():
                 all_png_paths.append(full_path)
                 all_labels.append(label)
             else:
-                print(f"[?] Pominęto: brak pliku {filename}")
+                tqdm.write(f'[?] Pominęto: brak pliku {filename}')
 
-    print(f"[{now()}] Znaleziono {len(all_png_paths)} poprawnych par w indeksie.")
+    tqdm.write(f'[{now()}] Znaleziono {len(all_png_paths)} poprawnych par w indeksie.')
 
     X_train, X_val, y_train, y_val = train_test_split(all_png_paths, all_labels, test_size=0.15, random_state=42)
 
@@ -120,7 +121,7 @@ def generate_dataset():
         process_and_save_split(f, "train", X_train, y_train)
         process_and_save_split(f, "val", X_val, y_val)
 
-    print(f"[{now()}] Dataset zapisany do {OUTPUT_FILE}")
+    tqdm.write(f'[{now()}] Dataset zapisany do {OUTPUT_FILE}')
 
 
 if __name__ == "__main__":

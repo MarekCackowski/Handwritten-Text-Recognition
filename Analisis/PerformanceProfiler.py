@@ -1,23 +1,22 @@
+from tqdm import tqdm
 import torch
 import time
 import matplotlib.pyplot as plt
-import numpy as np
 import os
+
+
+DEFAULT_PROFILER_DIR = os.path.join(os.getenv("OUTPUT_DIR", "output_data"), "chapter5_results")
+
 
 def profile_model_performance(model, dummy_input, device="cuda", num_runs=50):
     """ Mierzy czas inferencji (ms) i zużycie VRAM (MB) dla danego modelu. """
-    dev = torch.device(device)
-    is_cuda = dev.type == "cuda" and torch.cuda.is_available()
+    is_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+    dev = torch.device(device if is_cuda else "cpu")
+    num_runs = max(1, int(num_runs))
 
     # Przechodzimy w tryb ewaluacji i na odpowiednie urządzenie
     model.eval()
     model.to(dev)
-
-    # Obliczamy rozmiar samych wag i buforów modelu w pamięci GPU
-    weights_bytes = 0
-    if is_cuda:
-        weights_bytes = sum(p.numel() * p.element_size() for p in model.parameters()) + \
-                        sum(b.numel() * b.element_size() for b in model.buffers())
 
     # Przygotowujemy dane wejściowe na odpowiednim urządzeniu
     if isinstance(dummy_input, dict):
@@ -39,13 +38,14 @@ def profile_model_performance(model, dummy_input, device="cuda", num_runs=50):
         for _ in range(10):
             _ = _forward()
 
-    # Resetowanie statystyk pamięci GPU przed pomiarem
+    # Resetowanie statystyk pamięci GPU bezpośrednio przed pomiarem
     if is_cuda:
+        torch.cuda.synchronize(dev)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(dev)
-        start_mem = torch.cuda.memory_allocated(dev)
+        start_allocated = torch.cuda.memory_allocated(dev)
     else:
-        start_mem = 0
+        start_allocated = 0
 
     # Pomiar czasu inferencji
     start_time = time.perf_counter()
@@ -59,21 +59,30 @@ def profile_model_performance(model, dummy_input, device="cuda", num_runs=50):
     end_time = time.perf_counter()
 
     # Obliczanie szczytowego zużycia pamięci i średniego czasu inferencji
-    peak_mem = torch.cuda.max_memory_allocated(dev) if is_cuda else 0
-    activation_bytes = max(0, peak_mem - start_mem)
-    avg_time_ms = ((end_time - start_time) / num_runs) * 1000.0
-    used_vram_mb = (weights_bytes + activation_bytes) / (1024 * 1024)
+    if is_cuda:
+        peak_allocated = torch.cuda.max_memory_allocated(dev)
+        peak_reserved = torch.cuda.max_memory_reserved(dev)
+        activation_bytes = max(0, peak_allocated - start_allocated)
+        used_vram_mb = max(peak_reserved, start_allocated + activation_bytes) / (1024 * 1024)
+    else:
+        used_vram_mb = 0.0
 
+    # Zwracamy średni czas inferencji w milisekundach i szczytowe zużycie VRAM w MB
+    avg_time_ms = ((end_time - start_time) / num_runs) * 1000.0
     return avg_time_ms, used_vram_mb
 
 
-def plot_my_pipeline_time_breakdown(crnn_ms, capsnet_ms, transformer_ms, save_dir="chapter5_results"):
+def plot_my_pipeline_time_breakdown(crnn_ms, capsnet_ms, transformer_ms, save_dir=None):
     """ Rysuje wykres kołowy pokazujący wąskie gardła wewnątrz kaskady HTR. """
-    os.makedirs(save_dir, exist_ok=True)
+    target_dir = save_dir or DEFAULT_PROFILER_DIR
+    os.makedirs(target_dir, exist_ok=True)
 
     modules = ['CRNN (Ekstrakcja i OCR)', 'CapsNet (Weryfikacja)', 'ByT5 (Korekta)']
-    times = [crnn_ms, capsnet_ms, transformer_ms]
+    times = [max(0.0, float(crnn_ms)), max(0.0, float(capsnet_ms)), max(0.0, float(transformer_ms))]
     total_time = sum(times)
+    if total_time <= 0.0:
+        tqdm.write("Pominięto wykres kołowy: łączny czas inferencji wynosi 0 ms.")
+        return
 
     plt.figure(figsize=(8, 6))
     colors = ['#4C72B0', '#C44E52', '#55A868']
@@ -86,13 +95,14 @@ def plot_my_pipeline_time_breakdown(crnn_ms, capsnet_ms, transformer_ms, save_di
 
     plt.title(f"Rozkład czasu inferencji kaskady\n(Całkowity czas na 1 słowo: {total_time:.1f} ms)")
     plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, "5_7_pipeline_time_breakdown.png"), dpi=300)
+    plt.savefig(os.path.join(target_dir, "5_7_pipeline_time_breakdown.png"), dpi=300)
     plt.close()
 
 
-def generate_and_save_chapter5_plots(metrics_dict, save_dir="plots"):
+def generate_and_save_chapter5_plots(metrics_dict, save_dir=None):
     """ Generuje wykresy słupkowe z zebranych metryk. """
-    os.makedirs(save_dir, exist_ok=True)
+    target_dir = save_dir or DEFAULT_PROFILER_DIR
+    os.makedirs(target_dir, exist_ok=True)
     models = list(metrics_dict.keys())
     times = [metrics_dict[m]['time_ms'] for m in models]
     vrams = [metrics_dict[m]['vram_mb'] for m in models]
@@ -105,7 +115,7 @@ def generate_and_save_chapter5_plots(metrics_dict, save_dir="plots"):
     for i, v in enumerate(times):
         plt.text(i, v + 0.5, f"{v:.1f} ms", ha='center', va='bottom', fontweight='bold')
     plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, "inference_times.png"), dpi=300)
+    plt.savefig(os.path.join(target_dir, "inference_times.png"), dpi=300)
     plt.close()
 
     # Wykres szczytowego zużycia VRAM
@@ -116,10 +126,10 @@ def generate_and_save_chapter5_plots(metrics_dict, save_dir="plots"):
     for i, v in enumerate(vrams):
         plt.text(i, v + 5, f"{v:.0f} MB", ha='center', va='bottom', fontweight='bold')
     plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, "vram_usage.png"), dpi=300)
+    plt.savefig(os.path.join(target_dir, "vram_usage.png"), dpi=300)
     plt.close()
-    
-    print(f"Wykresy wygenerowano w folderze: {save_dir}/")
+
+    tqdm.write(f'Wykresy wygenerowano w folderze: {target_dir}/')
 
 
 def measure_full_page_time(pipeline_function, page_words_tensors, device="cuda"):
@@ -161,7 +171,7 @@ def measure_full_page_time(pipeline_function, page_words_tensors, device="cuda")
 
 def run_full_performance_profiling(crnn_model, capsnet_model, transformer_model, pipeline_func, dummy_img_crnn, dummy_features, dummy_tokens, page_words_tensors, device="cuda", save_dir="chapter5_results"):
     """ Wykonuje pełne profilowanie czasowe i pamięciowe rurociągu. """
-    print("Zbieranie metryk z modeli (profilowanie GPU).")
+    tqdm.write('Zbieranie metryk z modeli (profilowanie GPU).')
     
     metrics = {}
     t_crnn, v_crnn = profile_model_performance(crnn_model, dummy_img_crnn, device)
@@ -173,12 +183,12 @@ def run_full_performance_profiling(crnn_model, capsnet_model, transformer_model,
     t_trans, v_trans = profile_model_performance(transformer_model, dummy_tokens, device)
     metrics['ByT5 (Korekta)'] = {'time_ms': t_trans, 'vram_mb': v_trans}
     
-    print("Generowanie wykresów słupkowych czasu i VRAM.")
+    tqdm.write('Generowanie wykresów słupkowych czasu i VRAM.')
     generate_and_save_chapter5_plots(metrics, save_dir)
     
-    print("Rysowanie rozkładu (bottleneck) kaskady.")
+    tqdm.write('Rysowanie rozkładu (bottleneck) kaskady.')
     plot_my_pipeline_time_breakdown(t_crnn, t_caps, t_trans, save_dir)
     
-    print("Mierzenie czasu pełnej strony (OOD - Bentham/CVL).")
+    tqdm.write('Mierzenie czasu pełnej strony (OOD - Bentham/CVL).')
     page_time = measure_full_page_time(pipeline_func, page_words_tensors, device)
-    print(f"Zmierzony czas przetwarzania strony: {page_time:.2f} s")
+    tqdm.write(f'Zmierzony czas przetwarzania strony: {page_time:.2f} s')

@@ -372,7 +372,7 @@ def collate_fn_ignore_none(batch):
 
 def extract_crops():
     # 1. Setup Alphabet and Model
-    print(f"Extracting Hard/Context Characters")
+    tqdm.write(f'Extracting Hard/Context Characters')
 
     all_files = []
     for root, _, files in os.walk(INPUT_WORDS_DIR):
@@ -408,13 +408,13 @@ def extract_crops():
             model_dict.update(pretrained_dict)
             model.load_state_dict(model_dict)
 
-            print(f"Weights loaded successfully. Num classes: {len(char_list) + 1}")
+            tqdm.write(f'Weights loaded successfully. Num classes: {len(char_list) + 1}')
             model.eval()
         except Exception as e:
-            print(f"Error loading weights: {e}")
+            tqdm.write(f'Error loading weights: {e}')
             return
     else:
-        print(f"Checkpoint not found at {MODEL_PATH}")
+        tqdm.write(f'Checkpoint not found at {MODEL_PATH}')
         return
 
     # 3. Setup Data
@@ -431,7 +431,7 @@ def extract_crops():
         num_workers=num_workers, pin_memory=True, collate_fn=collate_fn_ignore_none
     )
 
-    print(f"Processing {len(dataset)} words.")
+    tqdm.write(f'Processing {len(dataset)} words.')
 
     count_errors_words = 0
     count_saved_chars = 0
@@ -556,11 +556,11 @@ def extract_crops():
                 except Exception:
                     pass
 
-    print(f"\n--- DONE ---")
-    print(f"Total Words with Errors processed: {count_errors_words}")
-    print(f"Total Hard/Context Characters saved: {count_saved_chars}")
-    print(f"Saved crops to: {OUTPUT_CHARS_DIR}")
-    print(f"Saved context words to: {OUTPUT_CONTEXT_DIR}")
+    tqdm.write(f'\n--- DONE ---')
+    tqdm.write(f'Total Words with Errors processed: {count_errors_words}')
+    tqdm.write(f'Total Hard/Context Characters saved: {count_saved_chars}')
+    tqdm.write(f'Saved crops to: {OUTPUT_CHARS_DIR}')
+    tqdm.write(f'Saved context words to: {OUTPUT_CONTEXT_DIR}')
 
 
 if __name__ == "__main__":

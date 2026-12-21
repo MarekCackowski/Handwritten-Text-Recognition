@@ -1,132 +1,98 @@
 services:
-  # Baza Metadanych. Przechowuje historię rozpoznań, współrzędne ramek, poprawki użytkownika i statystyki CER/WER.
   mongodb:
     image: mongo:4.4.18
     container_name: htr_mongo
     restart: always
-    ports:
-      - "27017:27017"
-    volumes:
-      - mongo_data:/data/db
-    networks:
-      - htr-network
+    ports: ["27017:27017"]
+    volumes: [mongo_data:/data/db]
     healthcheck:
       test: ["CMD", "mongo", "--eval", "db.adminCommand('ping')"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  # Służy jako broker wiadomości między API a Workerem oraz jako szybki cache dla statusów zadań.
   redis:
     image: redis:alpine
     container_name: htr_redis
     restart: always
-    ports:
-      - "6379:6379"
-    networks:
-      - htr-network
+    ports: ["6379:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  # Bazy danych słabo radzą sobie z wielkimi plikami binarnymi. MinIO robi to dobrze, zachowując przy tym porządek w plikach.
   minio:
     image: minio/minio
     container_name: htr_minio
     restart: always
-    ports:
-      - "9000:9000"    # API S3
-      - "9001:9001"    # Konsola WWW
+    ports: ["9000:9000", "9001:9001"]
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: admin123
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-admin123}
     command: server /data --console-address ":9001"
-    volumes:
-      - minio_data:/data
-    networks:
-      - htr-network
+    volumes: [minio_data:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "mc alias set local http://127.0.0.1:9000 $${MINIO_ACCESS_KEY:-admin} $${MINIO_SECRET_KEY:-admin123} >/dev/null 2>&1 && mc admin info local >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
-  htr-api:
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    container_name: htr_mlflow
+    restart: unless-stopped
+    ports: ["5000:5000"]
+    environment:
+      MLFLOW_SERVER_ALLOWED_HOSTS: "*"
+    volumes: ["./mlruns:/mlflow/mlruns"]
+    command: >
+      mlflow server
+      --host 0.0.0.0
+      --port 5000
+      --allowed-hosts "*"
+      --backend-store-uri sqlite:////mlflow/mlruns/mlflow.db
+      --default-artifact-root /mlflow/mlruns
+
+  htr-api: &htr-app
     build: .
-    image: htr-api:v6 # Podbijamy do v6 dla spójności bibliotek
+    image: htr-api:v6
     container_name: htr_api
     restart: on-failure
-    shm_size: '16gb'
+    shm_size: "16gb"
+    gpus: all
     depends_on:
-      mongodb:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    ports:
-      - "8000:8000"
+      mongodb: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      minio: { condition: service_healthy }
+    ports: ["8000:8000"]
+    volumes:
+      - .:/app
+      - /home/marek/HCR/Data:/app/Data:rw
+      - ~/.kaggle:/root/.kaggle:ro
+    environment:
+      MONGO_URL: mongodb://htr_mongo:27017
+      REDIS_HOST: htr_redis
+      REDIS_URL: redis://htr_redis:6379/0
+      MINIO_URL: htr_minio:9000
+      MINIO_ENDPOINT: htr_minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-admin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-admin123}
+      MINIO_SECURE: ${MINIO_SECURE:-False}
+      CELERY_BROKER_URL: redis://htr_redis:6379/0
+      CELERY_RESULT_BACKEND: redis://htr_redis:6379/1
+      BASE_DIR: /app/Data
+      OUTPUT_DIR: /app/output_data
+      PYTHONPATH: /app
     command: uvicorn App.Backend:app --host 0.0.0.0 --port 8000
-    environment:
-      - MONGO_URL=mongodb://mongodb:27017
-      - REDIS_HOST=redis
-      - MINIO_URL=minio:9000
-      - PYTHONPATH=/app
-    volumes:
-      # Mapowanie kodu źródłowego (Live-coding)
-      - .:/app
-      # Mapowanie wag modeli i danych użytkownika
-      - ./output_data:/app/output_data
-      - ./user_data:/app/user_data
-      - ./byt5_htr_refiner_final:/app/byt5_htr_refiner_final
-      # Folder z danymi SJP i NPZ na Twoim komputerze
-      - /home/marek/OCR:/app/data
-    networks:
-      - htr-network
-    deploy: # Obsługa GPU dla API (zapobiega ostrzeżeniu NVIDIA)
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [ gpu ]
 
-  # Analityka (celery)
   htr-worker:
-    build: .
-    image: htr-worker:v6 # Tag obrazu dla nowej wersji
+    <<: *htr-app
+    image: htr-worker:v6
     container_name: htr_worker
-    restart: on-failure
-    shm_size: '16gb'
-    depends_on:
-      mongodb:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    command: tail -f /dev/null # Pozostawiamy dla ręcznego odpalania treningu
-    environment:
-      - MONGO_URL=mongodb://mongodb:27017
-      - REDIS_HOST=redis
-      - MINIO_URL=minio:9000
-      - PYTHONPATH=/app
-    volumes:
-      - .:/app
-      - ./output_data:/app/output_data
-      - ./user_data:/app/user_data
-      - ./byt5_htr_refiner_final:/app/byt5_htr_refiner_final
-      - /home/marek/OCR:/app/data
-    networks:
-      - htr-network
-    # Konfiguracja karty NVIDIA
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+    ports: []
+    command: celery -A App.Worker:celery_app worker --loglevel=info --concurrency=1 --prefetch-multiplier=1
 
-# Definicja trwałych woluminów (dane nie znikną po restarcie kontenerów)
 volumes:
   mongo_data:
   minio_data:
-
-# Izolowana sieć dla komunikacji między kontenerami
-networks:
-  htr-network:
-    driver: bridge

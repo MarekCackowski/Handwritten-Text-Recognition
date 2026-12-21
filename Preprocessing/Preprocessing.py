@@ -13,6 +13,7 @@ from matplotlib import pyplot as plt
 from skimage.filters import threshold_sauvola
 from skimage.morphology import skeletonize
 from scipy.ndimage import distance_transform_edt, convolve
+from tqdm import tqdm
 
 
 # Segmentacja
@@ -163,8 +164,13 @@ def normalize_image(image: np.ndarray, BG: np.ndarray) -> np.ndarray:
     final_res = F_norm * 2.0 - 1.0
     return np.asarray(final_res, dtype=np.float32)
 
+# Wartości średnie i odchylenia standardowe dla normalizacji CRNN
+CRNN_MEAN = (0.8491,)
+CRNN_STD = (0.2259,)
+
 
 class Preprocessing:
+    """ Klasa odpowiedzialna za wstępne przetwarzanie obrazów do dalszego użytku w modelu CRNN. """
     def __init__(self):
         self.Binarizer = Binarizer
         self.kernel_size = 2
@@ -233,7 +239,6 @@ class Preprocessing:
         """ NL-Means Denoising """
         return cv.fastNlMeansDenoising(image, None, h=10, templateWindowSize=7, searchWindowSize=21)
 
-    @staticmethod
     def correct_skew(image: np.ndarray) -> np.ndarray:
         """ ML: Wykorzystanie Analizy Głównych Składowych (PCA) do prostowania strony. """
         # Szybka binaryzacja Otsu tylko po to, by znaleźć współrzędne atramentu
@@ -390,7 +395,7 @@ class Preprocessing:
             return np.where(skeleton, 0, 255).astype(np.uint8)
 
         except Exception as e:
-            print(f"Error during skeletonization: {e}")
+            tqdm.write(f'Error during skeletonization: {e}')
             return image
 
     @staticmethod
@@ -511,10 +516,8 @@ class Preprocessing:
 
     @staticmethod
     def preprocess_iam_dataset(raw_dir: str, output_dir: str, limit: int = None):
-        """
-        Automatyczne skanowanie i przetwarzanie bazy IAM.
-        Parsuje strukturę folderów, czyta words.txt i przygotowuje dane pod CRNN/CapsNet.
-        """
+        """ Automatyczne skanowanie i przetwarzanie bazy IAM.
+            Parsuje strukturę folderów, czyta words.txt i przygotowuje dane pod CRNN/CapsNet. """
         from tqdm import tqdm
         import os
 
@@ -523,7 +526,7 @@ class Preprocessing:
         images_base_path = os.path.join(raw_dir, "words")
 
         if not os.path.exists(words_txt_path):
-            print(f" BŁĄD: Nie znaleziono pliku etykiet w {words_txt_path}")
+            tqdm.write(f' BŁĄD: Nie znaleziono pliku etykiet w {words_txt_path}')
             return
 
         # Przygotowanie filtrów preprocessingu
@@ -539,7 +542,7 @@ class Preprocessing:
         if limit:
             data_lines = data_lines[:limit]
 
-        print(f" Rozpoczynam przetwarzanie {len(data_lines)} próbek IAM...")
+        tqdm.write(f' Rozpoczynam przetwarzanie {len(data_lines)} próbek IAM...')
 
         for line in tqdm(data_lines):
             parts = line.strip().split(" ")
@@ -581,7 +584,7 @@ class Preprocessing:
 
             processed_count += 1
 
-        print(f" Zakończono! Przetworzono pomyślnie {processed_count} plików.")
+        tqdm.write(f' Zakończono! Przetworzono pomyślnie {processed_count} plików.')
 
     @classmethod
     def deskew_image(cls, img):
@@ -636,40 +639,32 @@ class Preprocessing:
         return canvas
 
     @staticmethod
-    def process_for_crnn(crop_img: np.ndarray, target_h: int = 64, target_w: int = 256) -> np.ndarray:
+    def process_for_crnn(crop_img: np.ndarray, target_h: int = 64, target_w: int | None = 568) -> np.ndarray:
         """ Gwarantuje format: Czarny tekst, Białe tło, wyrównanie do lewej i sztywna wysokość. """
-        # Obsługa pustego wejścia
+        fallback_w = target_w if target_w is not None else 568
         if crop_img is None or crop_img.size == 0:
-            return np.full((target_h, target_w), 255, dtype=np.uint8)
+            return np.full((target_h, fallback_w), 255, dtype=np.uint8)
 
-        # Wymuszenie typu i kopii
         img = np.asarray(crop_img, dtype=np.uint8)
 
-        # Dynamiczna inwersja 
         if float(np.mean(img).item()) < 127:
             img = cv.bitwise_not(img)
 
         img = Preprocessing.deslant(img)
 
         h, w = img.shape[:2]
-
-        # Skalowanie dopasowane do wysokości
         scale = float(target_h) / max(1, h)
         new_w = max(1, int(w * scale))
-        new_h = target_h  # Zawsze 64
+        new_h = target_h
 
-        resized = cv.resize(img, (new_w, new_h), interpolation=cv.INTER_AREA)
-
-        # Zabezpieczenie przed zbyt długimi słowami
-        if new_w > target_w:
-            # Ściskamy słowo w poziomie
+        if target_w is not None and new_w > target_w:
             resized = cv.resize(img, (target_w, target_h), interpolation=cv.INTER_AREA)
             new_w = target_w
+        else:
+            resized = cv.resize(img, (new_w, new_h), interpolation=cv.INTER_AREA)
 
-        # Inicjalizacja czystego płótna
-        canvas: np.ndarray = np.full((target_h, target_w), 255, dtype=np.uint8)
-
-        # Wklejamy słowo do lewej krawędzi
+        canvas_w = target_w if target_w is not None else max(new_w, 32)
+        canvas: np.ndarray = np.full((target_h, canvas_w), 255, dtype=np.uint8)
         canvas[0:target_h, 0:new_w] = resized
 
         return canvas
@@ -1038,39 +1033,3 @@ def crop_cvl_content(img, padding=20):
         return cropped_top[y1:y2, x1:x2]
 
     return cropped_top
-
-if __name__ == "__main__":
-    TEST_IMAGE_PATH = r"C:\OCR\cvl-database\testset\pages\0052-2.tif"
-
-    # Inicjalizacja klas
-    preprocessor = Preprocessing()
-    line_seg = PageToLineSegmentor()
-    word_seg = LineToWordSegmentor()
-
-    print(f"Test na obrazie: {os.path.basename(TEST_IMAGE_PATH)}")
-
-    # Wczytanie obrazu
-    raw_img = cv.imread(TEST_IMAGE_PATH, cv.IMREAD_GRAYSCALE)
-    if raw_img is None:
-        print("Nie znaleziono obrazu.")
-    else:
-        # Cięcie dla CVL
-        cropped_img = crop_cvl_content(raw_img)
-
-        # Preprocessing
-        processed_inv = preprocessor.full_pipeline(cropped_img)
-
-        # Segmentacja linii
-        processed_norm = cv.bitwise_not(processed_inv)
-        lines, seams = line_seg.extract_lines(processed_norm)
-
-        # Ekstrakcja słów
-        if lines:
-            print(f"Wykryto {len(lines)} linii. Ekstrakcja słów.")
-            words_line_1 = word_seg.extract_atomic_crops(lines[0])
-            print(f"Sukces: Wycięto {len(words_line_1)} słów z pierwszej linii.")
-
-        print("Generowanie wizualizacji.")
-
-        # Wizualizacja wyciętych słów dla całej strony
-        visualize_word_segmentation(lines, word_seg)

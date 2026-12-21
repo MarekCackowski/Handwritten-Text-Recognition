@@ -34,10 +34,10 @@ def _sanitize_existing_filenames() -> int:
     na bezpieczne kody (#D, #C, itp.), aby uniknąć błędów systemu plików.
     """
     if not os.path.exists(folder_path):
-        print(f"Błąd: Folder {folder_path} nie istnieje!")
+        tqdm.write(f'Błąd: Folder {folder_path} nie istnieje!')
         return 0
 
-    print(f"--- Faza 1/2: Sanitacja nazw plików w {folder_path} ---")
+    tqdm.write(f'--- Faza 1/2: Sanitacja nazw plików w {folder_path} ---')
     renamed_count = 0
 
     for root, _, files in os.walk(folder_path):
@@ -66,9 +66,9 @@ def _sanitize_existing_filenames() -> int:
                     os.rename(old_path, new_path)
                     renamed_count += 1
                 except Exception as e:
-                    print(f"Błąd przy zmianie {filename}: {e}")
+                    tqdm.write(f'Błąd przy zmianie {filename}: {e}')
 
-    print(f"Sanitacja zakończona. Zmieniono nazw {renamed_count} plików.")
+    tqdm.write(f'Sanitacja zakończona. Zmieniono nazw {renamed_count} plików.')
     return renamed_count
 
 
@@ -112,7 +112,7 @@ def _cleanup_unlabeled_files(files_to_delete: Dict[str, str]):
     """
     Usuwa pliki, które pozostały w folderze po procesie mapowania (czyli są nienazwane).
     """
-    print("\n--- Usuwanie nienazwanych plików ---")
+    tqdm.write('\n--- Usuwanie nienazwanych plików ---')
     deleted_count = 0
 
     for _, full_path in files_to_delete.items():
@@ -120,9 +120,9 @@ def _cleanup_unlabeled_files(files_to_delete: Dict[str, str]):
             os.remove(full_path)
             deleted_count += 1
         except OSError as e:
-            print(f"Nie można usunąć {full_path}: {e}")
+            tqdm.write(f'Nie można usunąć {full_path}: {e}')
 
-    print(f"Usunięto: {deleted_count} nienazwanych plików.")
+    tqdm.write(f'Usunięto: {deleted_count} nienazwanych plików.')
 
 
 def process_labels_and_rename():
@@ -130,7 +130,7 @@ def process_labels_and_rename():
     Krok 2: Odczytuje etykiety z pliku i nadaje plikom finalne, czytelne nazwy.
     """
     if not os.path.exists(folder_path) or not os.path.exists(labels_path):
-        print("Błąd: Sprawdź ścieżki folderu lub etykiet.")
+        tqdm.write('Błąd: Sprawdź ścieżki folderu lub etykiet.')
         return
 
     # Słownik śledzący unikalne nazwy słów i ich liczniki (np. "the": 1, "the": 2)
@@ -140,7 +140,7 @@ def process_labels_and_rename():
     files_location_map = index_files(folder_path)
     files_to_delete_after = files_location_map.copy()  # Kopią śledzimy, co usunąć
 
-    print(f"\n--- Faza 2/2: Mapowanie {labels_path} na pliki ---")
+    tqdm.write(f'\n--- Faza 2/2: Mapowanie {labels_path} na pliki ---')
 
     success_count = 0
     with open(labels_path, 'r', encoding='utf-8') as f:
@@ -199,13 +199,13 @@ def process_labels_and_rename():
                 success_count += 1
 
             except OSError as e:
-                print(f"Błąd przy zmianie nazwy {txt_id} na {new_filename}: {e}")
+                tqdm.write(f'Błąd przy zmianie nazwy {txt_id} na {new_filename}: {e}')
         else:
             # Jeśli ID nie znalezione (plik już nazwany/usunięty w innej fazie)
             pass
 
-    print("-" * 30)
-    print(f"Mapowanie DONE! Pomyślnie zmieniono nazw: {success_count}")
+    tqdm.write(str('-' * 30))
+    tqdm.write(f'Mapowanie DONE! Pomyślnie zmieniono nazw: {success_count}')
 
     # 4. KROK KOŃCOWY: SPRZĄTANIE
     _cleanup_unlabeled_files(files_to_delete_after)
@@ -214,7 +214,7 @@ def process_labels_and_rename():
 def run_full_preprocessor():
     """Główna sekwencja wykonawcza."""
     if not os.path.exists(folder_path):
-        print(f"BŁĄD KRYTYCZNY: Nie znaleziono folderu danych: {folder_path}")
+        tqdm.write(f'BŁĄD KRYTYCZNY: Nie znaleziono folderu danych: {folder_path}')
         return
 
     # Faza 1: Sanitacja (Zabezpieczenie przed błędami w nazewnictwie)

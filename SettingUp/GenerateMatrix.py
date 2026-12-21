@@ -55,7 +55,7 @@ def main():
     CHAR_LIST = sorted(list("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.,!?:;\"'()-/ "))
     CHAR_TO_IDX = {c: i for i, c in enumerate(CHAR_LIST)}
 
-    print("Inicjalizacja kaskady wizualnej")
+    tqdm.write('Inicjalizacja kaskady wizualnej')
     model_crnn = ResNetCRNN(num_classes=len(CHAR_LIST) + 1).to(device).half().eval()
     checkpoint_crnn = torch.load(CRNN_WEIGHTS, map_location=device)
 
@@ -64,7 +64,7 @@ def main():
         model_crnn.load_state_dict(checkpoint_crnn['model_state'])
     else:
         model_crnn.load_state_dict(checkpoint_crnn)
-    print("[+] Model CRNN wczytany pomyślnie.")
+    tqdm.write('[+] Model CRNN wczytany pomyślnie.')
 
     # CapsNet
     model_caps = CapsNet(num_classes=62).to(device).half().eval()
@@ -74,7 +74,7 @@ def main():
         model_caps.load_state_dict(checkpoint_caps['model_state'])
     else:
         model_caps.load_state_dict(checkpoint_caps)
-    print("[+] Model CapsNet wczytany pomyślnie.")
+    tqdm.write('[+] Model CapsNet wczytany pomyślnie.')
 
     pipeline = CRNNInferencePipeline(model_crnn, CHAR_LIST, device)
     pipeline.refiner = CascadeRefinementNetwork(model_caps, CHAR_LIST, pipeline)
@@ -85,13 +85,13 @@ def main():
     conf_matrix = np.zeros((size, size), dtype=np.float32)
 
     if not os.path.exists(LABELS_FILE):
-        print(f"[!] BŁĄD: Nie znaleziono pliku etykiet: {LABELS_FILE}")
+        tqdm.write(f'[!] BŁĄD: Nie znaleziono pliku etykiet: {LABELS_FILE}')
         return
 
     with open(LABELS_FILE, 'r', encoding='utf-8') as f:
         data_lines = f.readlines()
 
-    print(f"[*] Przetwarzanie {len(data_lines)} linii tekstu.")
+    tqdm.write(f'[*] Przetwarzanie {len(data_lines)} linii tekstu.')
 
     for line in tqdm(data_lines):
         try:
@@ -121,13 +121,13 @@ def main():
         except Exception as e:
             continue
 
-    print("Normalizacja macierzy.")
+    tqdm.write('Normalizacja macierzy.')
     row_sums = conf_matrix.sum(axis=1, keepdims=True)
     # Zastępujemy zera jedynkami w sumach, żeby uniknąć NaN
     norm_matrix = np.divide(conf_matrix, row_sums, out=np.zeros_like(conf_matrix), where=row_sums != 0)
 
     np.save(OUTPUT_MATRIX, norm_matrix)
-    print(f"Sukces! Znormalizowana macierz zapisana w: {OUTPUT_MATRIX}")
+    tqdm.write(f'Sukces! Znormalizowana macierz zapisana w: {OUTPUT_MATRIX}')
 
 
 if __name__ == "__main__":

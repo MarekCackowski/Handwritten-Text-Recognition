@@ -25,7 +25,7 @@ class MultiFileStream(io.RawIOBase):
         if not chunk and self.current_idx < len(self.files) - 1:
             self.current_file.close()
             self.current_idx += 1
-            print(f"\n[Strumień] Przełączam na: {os.path.basename(self.files[self.current_idx])}")
+            tqdm.write(f'\n[Strumień] Przełączam na: {os.path.basename(self.files[self.current_idx])}')
             self.current_file = open(self.files[self.current_idx], 'rb')
             return self.read(size)
         return chunk
@@ -49,7 +49,7 @@ czesci_archiwum = [
 
 for p in czesci_archiwum:
     if not os.path.exists(p):
-        print(f"BŁĄD: Nie znaleziono pliku {p}")
+        tqdm.write(f'BŁĄD: Nie znaleziono pliku {p}')
         exit()
 
 # --- 4. PROCES ROZPAKOWYWANIA ---
@@ -97,4 +97,4 @@ try:
 finally:
     stream.close()
 
-print(f"\nSukces! Wyodrębniono wybraną interpunkcję do: {target_root}")
+tqdm.write(f'\nSukces! Wyodrębniono wybraną interpunkcję do: {target_root}')
