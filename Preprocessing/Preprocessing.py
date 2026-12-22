@@ -15,10 +15,6 @@ from skimage.morphology import skeletonize
 from scipy.ndimage import distance_transform_edt, convolve
 from tqdm import tqdm
 
-
-# Segmentacja
-from Preprocessing.OpticalLayoutRecognition import PageToLineSegmentor, LineToWordSegmentor
-
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
 
@@ -71,36 +67,35 @@ class Binarizer:
         ), dtype=np.uint8)
 
         sauvola_thresh = threshold_sauvola(img, window_size=self.n_win, k=current_k)
-        sauvola_bin = np.where(img > sauvola_thresh, 255, 0).astype(np.uint8)
 
-        final = np.zeros_like(adaptive_bin, dtype=np.uint8)
-        n_labels, labels, stats, _ = cv.connectedComponentsWithStats(sauvola_bin, connectivity=8)
+        # Odwrócona maska do poprawnej analizy składowych spójnych i przekrycia
+        sauvola_text = np.where(img <= sauvola_thresh, 255, 0).astype(np.uint8)
+        adaptive_text = cv.bitwise_not(adaptive_bin)
+
+        """ Łączymy wyniki 2 metod binaryzacji (Sauvola + progowanie adaptacyjne Gaussa):
+            za prawdziwy tekst uznajemy wyłącznie składowe spójne z Sauvoli, które mają wystarczające pokrycie z
+            maską adaptacyjną. Ma to na celu wyeliminowanie artefaktów tła i drobnych zakłóceń. """
+        final_text = np.zeros_like(adaptive_text, dtype=np.uint8)
+        n_labels, labels, stats, _ = cv.connectedComponentsWithStats(sauvola_text, connectivity=8)
 
         for j in range(1, n_labels):
             comp = np.where(labels == j, 255, 0).astype(np.uint8)
-
-            # type: ignore dla bitwise_and, bo stubs OpenCV mają błędy w definicji Unionów
-            mask_overlap = cv.bitwise_and(comp, adaptive_bin)  # type: ignore
-
-            # Rzutujemy na float, aby uniknąć błędów __truediv__ na typach generic
-            comp_sum = float(np.sum(comp).item()) / 255.0
-
+            mask_overlap = cv.bitwise_and(comp, adaptive_text)  # type: ignore
+            comp_sum = float(stats[j, cv.CC_STAT_AREA])
             if comp_sum <= 0.0:
                 continue
+            if float(np.sum(mask_overlap > 0)) / comp_sum >= self.overlap_threshold:
+                final_text[labels == j] = 255
 
-            overlap_sum = float(np.sum(mask_overlap > 0))
-            overlap = overlap_sum / comp_sum
-            if overlap >= self.overlap_threshold:
-                final[labels == j] = 255
-
-        stroke_estimate = int(self.estimate_stroke_width(final))
-        final = self.filter_small_cc(final, stroke_estimate, min_ratio=0.5)
+        stroke_estimate = int(self.estimate_stroke_width(final_text))
+        final_text = self.filter_small_cc(final_text, stroke_estimate, min_ratio=0.5)
 
         kernel_close = cv.getStructuringElement(cv.MORPH_ELLIPSE, (3, 3))
-        final = cv.morphologyEx(final, cv.MORPH_CLOSE, kernel_close)
+        final_text = cv.morphologyEx(final_text, cv.MORPH_CLOSE, kernel_close)
 
         kernel_dilate = cv.getStructuringElement(cv.MORPH_ELLIPSE, (2, 2))
-        return np.asarray(cv.dilate(final, kernel_dilate, iterations=1), dtype=np.uint8)
+        final_text = np.asarray(cv.dilate(final_text, kernel_dilate, iterations=1), dtype=np.uint8)
+        return cv.bitwise_not(final_text)
 
 
 def estimate_background(image: np.ndarray, niblack_binary: np.ndarray) -> np.ndarray:
@@ -194,41 +189,31 @@ class Preprocessing:
 
     @staticmethod
     def area_filter(binary_image: np.ndarray, min_area_fallback: int = 3) -> np.ndarray:
-        """ Oczekuje formatu: białe obiekty (szum/litery) na czarnym tle. 
-            Dynamicznie oblicza próg usuwania szumu na podstawie mediany grubości atramentu."""
-        work_bin = binary_image.copy()
-        n_labels, labels, stats, _ = cv.connectedComponentsWithStats(work_bin, connectivity=8)
-        
-        # Jeśli obraz jest pusty (tylko tło), po prostu go zwracamy
-        if n_labels <= 1:
-            return work_bin
-            
-        # Szacowanie grubości kreski
-        thicknesses = []
-        for i in range(1, n_labels):
-            # Ignorujemy bardzo małe obiekty, które prawdopodobnie są szumem (np. pojedyncze piksele)
-            if stats[i, cv.CC_STAT_AREA] > 2: 
-                w = stats[i, cv.CC_STAT_WIDTH]
-                h = stats[i, cv.CC_STAT_HEIGHT]
+        """ Oczekuje formatu: białe obiekty (255) na czarnym tle (0).
+            Szacuje grubość kreski z distanceTransform (zamiast min(w, h) całych konturów),
+            dzięki czemu nie usuwa kropek i kresek polskich znaków diakrytycznych. """
+        if binary_image is None or binary_image.size == 0:
+            return binary_image
 
-                # Krótszy bok obiektu (nawet dla długich liter 'l' czy szerokich 'm') świetnie oddaje grubość kreski
-                thicknesses.append(min(w, h))
-                
-        # Jeśli po odfiltrowaniu nie ma żadnych sensownych obiektów
-        if not thicknesses:
-            return work_bin
-            
-        median_thickness = np.median(thicknesses)
-        
-        # Ustalenie dynamicznego progu minimalnej powierzchni na podstawie szacowanej grubości kreski
-        dynamic_min_area = max(min_area_fallback, int((median_thickness ** 2) * 0.30))
-        
-        # KROK 3: Filtrowanie
-        for i in range(1, n_labels):
-            if stats[i, cv.CC_STAT_AREA] < dynamic_min_area:
-                work_bin[labels == i] = 0  # Kasujemy plamkę
-                
-        return work_bin
+        # Używamy np.asarray, aby linter wiedział, że to ndarray typu uint8
+        work_bin = np.asarray(binary_image, dtype=np.uint8)
+        n_labels, labels, stats, _ = cv.connectedComponentsWithStats(work_bin, connectivity=8)
+        if n_labels <= 1:
+            return work_bin.copy()
+
+        # Obliczamy distanceTransform tylko raz dla całego obrazu, zamiast dla każdego komponentu
+        dist = cv.distanceTransform(work_bin, cv.DIST_L2, 3)
+        fg_dist = dist[dist > 0]
+        if fg_dist.size > 0:
+            est_stroke = float(np.median(fg_dist)) * 2.0
+            dynamic_min_area = max(min_area_fallback, min(16, int((est_stroke ** 2) * 0.30)))
+        else:
+            dynamic_min_area = min_area_fallback
+
+        # Zwracamy maskę komponentów, które mają wystarczającą powierzchnię
+        keep = np.zeros(n_labels, dtype=bool)
+        keep[1:] = stats[1:, cv.CC_STAT_AREA] >= dynamic_min_area
+        return keep[labels].astype(np.uint8) * 255
 
     @staticmethod
     def denoise_fast(image: np.ndarray) -> np.ndarray:
@@ -239,6 +224,7 @@ class Preprocessing:
         """ NL-Means Denoising """
         return cv.fastNlMeansDenoising(image, None, h=10, templateWindowSize=7, searchWindowSize=21)
 
+    @staticmethod
     def correct_skew(image: np.ndarray) -> np.ndarray:
         """ ML: Wykorzystanie Analizy Głównych Składowych (PCA) do prostowania strony. """
         # Szybka binaryzacja Otsu tylko po to, by znaleźć współrzędne atramentu
@@ -493,26 +479,37 @@ class Preprocessing:
 
     @staticmethod
     def smart_binarization(img: np.ndarray) -> np.ndarray:
-        """ ML: Używa K-Means do precyzyjnej binaryzacji lub adaptuje Sauvola dla dokumentów w kratkę. """
-        # Wstępna analiza szumu (Canny + Hough), by wykryć linie
+        """ ML: K-Means dla czystych stron lub Sauvola dla dokumentów w kratkę.
+            Zawsze zwraca spójny format: czarny tekst (0) na białym tle (255). """
+        if img is None or img.size == 0:
+            return img
+        if int(img.max()) == int(img.min()):
+            fill_val = 255 if float(np.mean(img)) >= 127.0 else 0
+            return np.full(img.shape, fill_val, dtype=np.uint8)
+
         edges = cv.Canny(img, 50, 150, apertureSize=3)
         lines = cv.HoughLinesP(edges, 1, np.pi / 180, threshold=100, minLineLength=100, maxLineGap=10)
 
         if lines is None or len(lines) < 5:
-            # Brak linii -> Czysta kartka -> Używamy K-Means do separacji pikseli
+            # Brak linii sugeruje, że strona jest czysta lub jednolita. Używamy K-Means do binarizacji
             Z = img.reshape((-1, 1)).astype(np.float32)
             criteria = (cv.TERM_CRITERIA_EPS + cv.TERM_CRITERIA_MAX_ITER, 10, 1.0)
             _, labels, centers = cv.kmeans(Z, 2, None, criteria, 3, cv.KMEANS_PP_CENTERS)
 
-            # Identyfikacja, który klaster to atrament (ten ciemniejszy)
-            ink_label = 0 if centers[0] < centers[1] else 1
+            # Sprawdzenie, czy centra są wystarczająco różne, aby uniknąć błędów przy jednolitych wycinkach
+            c0 = float(centers[0, 0])
+            c1 = float(centers[1, 0])
+            if abs(c0 - c1) < 5.0:
+                fill_val = 255 if float(np.mean(img)) >= 127.0 else 0
+                return np.full(img.shape, fill_val, dtype=np.uint8)
 
-            # Generowanie binarnej maski bezpośrednio z etykiet K-Means
+            ink_label = 0 if c0 < c1 else 1
             binary = np.where(labels.flatten() == ink_label, 0, 255).astype(np.uint8)
             return binary.reshape(img.shape)
-        else:
-            # Wykryto kratkę / linie ułożone w zeszyt — fallback do Sauvoli z usuwaniem linii
-            return Preprocessing.apply_sauvola_with_line_removal(img)
+
+        # W przypadku wykrycia linii, stosujemy Sauvola z usuwaniem linii, żeby kratki zeszytu nie zakłócały binarizacji
+        sauvola_bin = Preprocessing.apply_sauvola_with_line_removal(img)
+        return cv.bitwise_not(sauvola_bin)
 
     @staticmethod
     def preprocess_iam_dataset(raw_dir: str, output_dir: str, limit: int = None):
@@ -536,6 +533,7 @@ class Preprocessing:
             lines = f.readlines()
 
         processed_count = 0
+        
         # IAM words.txt zaczyna się od metadanych (linie na #)
         data_lines = [l for l in lines if not l.startswith("#")]
 
@@ -564,23 +562,18 @@ class Preprocessing:
             if not os.path.exists(img_path):
                 continue
 
-            # 1. Wczytanie i wstępna obróbka
+            #  Wczytanie i wstępna obróbka
             img = cv.imread(img_path, cv.IMREAD_GRAYSCALE)
             if img is None: continue
 
-            # 2. Pipeline (używamy Twojej nowej logiki)
-            # Możesz tu wybrać: full_pipeline lub konkretne kroki pod CRNN
+            # Pipeline przetwarzania: deskew -> binarize -> normalize_stroke_width -> process_for_crnn
             processed = prep.process_for_crnn(img)
 
-            # 3. Zapis do nowej struktury (np. podział na znaki lub czyste słowa)
-            # Tutaj decydujesz, czy idzie do folderu 'train' czy wg etykiet
+            # Zapis do nowej struktury
             target_path = os.path.join(output_dir, f"{word_id}.png")
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
 
             cv.imwrite(target_path, processed)
-
-            # Opcjonalnie: Zapis metadanych .npz, o których rozmawialiśmy
-            # np.savez(target_path.replace(".png", ".npz"), gt=label, id=word_id)
 
             processed_count += 1
 
@@ -708,35 +701,50 @@ class Preprocessing:
         return cv.bitwise_not(restored_fat)
 
     def full_pipeline(self, page: np.ndarray) -> np.ndarray:
-        """ Zintegrowany potok przetwarzania wstępnego z użyciem algorytmów ML. """
-        # Wyostrzenie kontrastu oparte na klasteryzacji
-        img = self.enhance_contrast_kmeans(page)
+        """ Zintegrowany potok przetwarzania wstępnego:
+            binaryzacja działa wyłącznie jako maska pomocnicza tła/szumu, a wynik wraca
+            w pełnej skali szarości (ciemny tekst na białym tle 255) — bez szkieletowania. """
+        if page is None or page.size == 0:
+            return page
+        if int(page.max()) == int(page.min()):
+            return np.full(page.shape, 255, dtype=np.uint8)
 
-        # Wyeliminowanie gradientów i cieni
-        img = self.remove_shadows(img)
+        # 1. Usunięcie cieni i gradientów oświetlenia przed rozciąganiem kontrastu
+        img = self.remove_shadows(page)
+        if int(img.max()) == int(img.min()):
+            return np.full(page.shape, 255, dtype=np.uint8)
 
-        # Prostowanie oparte na PCA
+        # 2. Prostowanie strony na bazie PCA (przed filtrami poziomymi/pionowymi kratki)
         img = self.correct_skew(img)
 
-        # Usuwanie siatki z odbudową atramentu
+        # 3. Wykrycie długich linii / kratki i uzupełnienie wyciętych miejsc metodą inpaintingu
         img = self.inpaint_line_removal(img)
 
-        # Podbicie krawędzi atramentu
+        # 4. Wyostrzenie kontrastu (K-Means) w skali szarości i podbicie krawędzi
+        img = self.enhance_contrast_kmeans(img)
         img = self.apply_unsharp_mask(img)
 
-        # Binaryzacja (K-Means dla czystych stron, Sauvola dla zeszytów)
+        # 5. Binaryzacja pomocnicza: K-Means (czyste strony) lub Sauvola (kratka >= 5 linii)
         binary = self.smart_binarization(img)
+        text_mask = cv.bitwise_not(binary) if float(np.mean(binary)) > 127.0 else binary.copy()
 
-        # Konwersja do białego tekstu na czarnym tle i normalizacja
-        binary_inv = cv.bitwise_not(binary)
-        binary_inv = self.standardize_ink_thickness(binary_inv, target_thickness=3)
-        
-        # Oczyszczanie z szumu
-        binary_inv = self.area_filter(binary_inv, min_area_fallback=3)
+        # 6. Odszumianie samej maski (usuwa plamki < 3 px, nie kasuje kropek i znaków diakrytycznych PL)
+        n_labels, labels, stats, _ = cv.connectedComponentsWithStats(text_mask, connectivity=8)
+        if n_labels > 1:
+            keep = np.zeros(n_labels, dtype=bool)
+            keep[1:] = stats[1:, cv.CC_STAT_AREA] >= 3
+            text_mask = keep[labels].astype(np.uint8) * 255
 
-        # Zwracamy czysty obraz (Biały tekst, Czarne tło) gotowy do segmentacji
-        return binary_inv
+        if not np.any(text_mask):
+            return np.full(page.shape, 255, dtype=np.uint8)
 
+        # 7. Mały margines wokół wykrytego tekstu, aby nie uciąć półtonowych krawędzi w skali szarości
+        pad_kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (5, 5))
+        keep_zone = cv.dilate(text_mask, pad_kernel, iterations=1)
+
+        # 8. Nałożenie maski pomocniczej na obraz w skali szarości
+        return np.where(keep_zone > 0, img, 255).astype(np.uint8)
+    
     @staticmethod
     def anisotropic_diffusion(img: np.ndarray, iterations: int = 5, kappa: int = 50, gamma: float = 0.1):
         """ Wygładzanie krawędziowe. Kappa steruje czułością na krawędzie, gamma szybkością dyfuzji. """
